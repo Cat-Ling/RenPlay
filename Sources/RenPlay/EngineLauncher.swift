@@ -1535,6 +1535,67 @@ public final class EngineLauncher {
             except Exception:
                 pass
 
+        if not _renplay_safe_mode:
+            try:
+                _vid_mod = renpy.display.video
+                _movie_cls = getattr(_vid_mod, "Movie", None)
+                if _movie_cls is not None and not getattr(_movie_cls, "_renplay_flash_hooked", False):
+                    _orig_movie_render = _movie_cls.render
+                    _black_movie_fill = Solid((0, 0, 0, 255))
+                    _white_bg_tags = set(("pantawhite", "white", "whitebg", "bgwhite", "blanco", "flashwhite"))
+
+                    def _renplay_is_white_backdrop():
+                        try:
+                            ctx = renpy.game.context()
+                            layers = getattr(getattr(ctx, "scene_lists", None), "layers", None)
+                            if not isinstance(layers, dict):
+                                return False
+                            for sle in layers.get("master", ()):
+                                tag = getattr(sle, "tag", None)
+                                if isinstance(tag, (str, type(u""))) and tag.lower() in _white_bg_tags:
+                                    return True
+                                nm = getattr(sle, "name", None)
+                                if nm and str(nm[0]).lower() in _white_bg_tags:
+                                    return True
+                                disp = getattr(sle, "displayable", None)
+                                col = getattr(disp, "color", None)
+                                if col is not None and isinstance(disp, Solid):
+                                    rgba = tuple(col)
+                                    if len(rgba) >= 4 and rgba[0] >= 220 and rgba[1] >= 220 and rgba[2] >= 220 and rgba[3] >= 200:
+                                        return True
+                        except Exception:
+                            pass
+                        return False
+
+                    def _renplay_movie_render(self, width, height, st, at):
+                        rv = _orig_movie_render(self, width, height, st, at)
+                        if (
+                            rv.width == 0
+                            and rv.height == 0
+                            and getattr(self, "_play", None)
+                            and getattr(self, "start_image", None) is None
+                            and not getattr(self, "mask", None)
+                            and not getattr(self, "side_mask", False)
+                            and getattr(self, "size", None) is None
+                            and not getattr(renpy.game.preferences, "video_image_fallback", False)
+                        ):
+                            ch = getattr(self, "channel", "movie")
+                            is_loading = (
+                                bool(renpy.audio.music.get_playing(ch))
+                                or (ch in getattr(_vid_mod, "reset_channels", ()))
+                                or st <= 0.15
+                            )
+                            if is_loading and _renplay_is_white_backdrop():
+                                fw = max(1, int(width or getattr(config, "screen_width", 1920) or 1920))
+                                fh = max(1, int(height or getattr(config, "screen_height", 1080) or 1080))
+                                return renpy.display.render.render(_black_movie_fill, fw, fh, st, at)
+                        return rv
+
+                    _movie_cls.render = _renplay_movie_render
+                    _movie_cls._renplay_flash_hooked = True
+            except Exception:
+                pass
+
         def _renplay_post_key(vk, scancode, down_unicode, mod=0):
             if _renplay_pg is None:
                 return
