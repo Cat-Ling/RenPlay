@@ -66,6 +66,26 @@ init 999 python hide:
     except Exception:
         pass
 
+    _force_rollback = (not _renplay_safe_mode) and (_renplay_os.environ.get("RENPY_FORCE_ROLLBACK") == "1")
+    _force_skip = (not _renplay_safe_mode) and (_renplay_os.environ.get("RENPY_FORCE_SKIP") == "1")
+
+    def _renplay_enforce_rollback_skip():
+        if _force_rollback:
+            try:
+                config.rollback_enabled = True
+                if getattr(config, "hard_rollback_limit", 0) < 256:
+                    config.hard_rollback_limit = 256
+                renpy.store._rollback = True
+            except Exception:
+                pass
+        if _force_skip:
+            try:
+                config.allow_skipping = True
+                config.skip_indicator = True
+                renpy.store._skipping = True
+            except Exception:
+                pass
+
     if _renplay_safe_mode:
         try:
             config.image_cache_size_mb = 64
@@ -79,13 +99,14 @@ init 999 python hide:
             config.developer = True
         if _renplay_os.environ.get("RENPY_ENABLE_CONSOLE") == "1":
             config.console = True
-        if _renplay_os.environ.get("RENPY_FORCE_ROLLBACK") == "1":
-            config.rollback_enabled = True
-            if getattr(config, "hard_rollback_limit", 0) < 256:
-                config.hard_rollback_limit = 256
-        if _renplay_os.environ.get("RENPY_FORCE_SKIP") == "1":
-            config.allow_skipping = True
-            config.skip_indicator = True
+        _renplay_enforce_rollback_skip()
+        if _force_rollback or _force_skip:
+            for _cb_list in (getattr(config, "start_callbacks", None), getattr(config, "after_load_callbacks", None)):
+                try:
+                    if _cb_list is not None and _renplay_enforce_rollback_skip not in _cb_list:
+                        _cb_list.append(_renplay_enforce_rollback_skip)
+                except Exception:
+                    pass
         if _renplay_os.environ.get("RENPY_FORCE_UNSEEN_SKIP") == "1":
             preferences.skip_unseen = True
 
@@ -173,6 +194,11 @@ init 999 python hide:
                     preferences.text_box_opacity = 0.35
                 elif hasattr(preferences, "text_box_opacity"):
                     preferences.text_box_opacity = 1.0
+            except Exception:
+                pass
+            try:
+                if not getattr(renpy.game.context(), "init_phase", False):
+                    renpy.style.rebuild()
             except Exception:
                 pass
             renpy.exports.restart_interaction()
@@ -577,21 +603,37 @@ init 999 python hide:
                 preferences.volumes["main"] = val
             return
         if op == "set_transparent_textbox":
+            if _renplay_safe_mode:
+                return
             _renplay_apply_transparent_textbox(bool(req.get("enabled", False)))
             return
         if op == "open_console":
+            if _renplay_safe_mode:
+                return
             try:
+                if getattr(_console, "console", None) is None and hasattr(_console, "DebugConsole"):
+                    config.console = True
+                    _console.console = _console.DebugConsole()
                 _console.enter()
+            except _renplay_control_exceptions:
+                raise
             except Exception:
                 pass
             return
         if op == "reload_script":
+            if _renplay_safe_mode:
+                return
             try:
                 renpy.exports.reload_script()
+            except _renplay_control_exceptions:
+                raise
             except Exception:
                 pass
             return
         if op == "set_variants":
+            if _renplay_safe_mode:
+                _renplay_post_rpc_reply_obj({"op": "set_variants", "ok": False, "error": "Disabled in Safe Mode"})
+                return
             variants = req.get("variants", [])
             if isinstance(variants, list) and variants:
                 try:
@@ -611,6 +653,9 @@ init 999 python hide:
                     _renplay_post_rpc_reply_obj({"op": "set_variants", "ok": False, "error": str(exc)})
             return
         if op == "unlock_gallery":
+            if _renplay_safe_mode:
+                _renplay_post_rpc_reply_obj({"op": "unlock_gallery", "ok": False, "error": "Disabled in Safe Mode"})
+                return
             try:
                 p = renpy.game.persistent
                 if getattr(p, "_seen_ever", None) is None or not isinstance(p._seen_ever, dict):
@@ -811,6 +856,9 @@ init 999 python hide:
             _renplay_post_rpc_reply_obj({"op": "list_vars", "scope": scope, "items": items})
             return
         if op == "set_var":
+            if _renplay_safe_mode:
+                _renplay_post_rpc_reply_obj({"op": "set_var", "ok": False, "error": "Disabled in Safe Mode"})
+                return
             scope = req.get("scope", "store")
             name = str(req.get("name", ""))
             kind = str(req.get("kind", "str"))
@@ -835,6 +883,8 @@ init 999 python hide:
                 _renplay_post_rpc_reply_obj({"op": "set_var", "ok": False, "error": str(exc)})
             return
         if op == "toggle_freeze":
+            if _renplay_safe_mode:
+                return
             scope = req.get("scope", "store")
             name = str(req.get("name", ""))
             key = (scope, name)
@@ -991,6 +1041,18 @@ init 999 python hide:
             except Exception:
                 pass
 
+        if not _renplay_safe_mode and (_force_rollback or _force_skip):
+            if _force_rollback and not getattr(renpy.store, "_rollback", True):
+                try:
+                    renpy.store._rollback = True
+                except Exception:
+                    pass
+            if _force_skip and not getattr(renpy.store, "_skipping", True):
+                try:
+                    renpy.store._skipping = True
+                except Exception:
+                    pass
+
         if _renplay_c_consume_rpc is not None:
             try:
                 while True:
@@ -999,6 +1061,8 @@ init 999 python hide:
                         break
                     raw_req = _renplay_rpc_buf.raw[:rn].decode("utf-8", "replace")
                     _renplay_handle_rpc(_renplay_json.loads(raw_req))
+            except _renplay_control_exceptions:
+                raise
             except Exception:
                 pass
 

@@ -806,6 +806,131 @@ struct SMBStreamingTests {
         #expect(rc < 0)
     }
 
+    @Test("SMB server edits propagate only to linked non-customized games and favorites round-trip")
+    func smbServerPropagationAndFavorites() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = LibraryStore(rootDir: dir)
+        let serverA = SMBServerProfile(
+            displayName: "Server A",
+            host: "192.168.1.10",
+            port: 445,
+            username: "userA",
+            domain: "WORKGROUP",
+            isGuest: false
+        )
+        let serverB = SMBServerProfile(
+            displayName: "Server B",
+            host: "192.168.1.20",
+            port: 445,
+            username: "userB",
+            domain: "HOME",
+            isGuest: false
+        )
+        _ = try store.upsertSMBServer(serverA, password: "pwA")
+        _ = try store.upsertSMBServer(serverB, password: "pwB")
+
+        let gLinked = GameEntry(
+            displayName: "Game A Linked",
+            folderName: "GameALinked",
+            remoteSource: SMBGameSource(
+                serverID: serverA.id,
+                host: serverA.host,
+                port: serverA.port,
+                share: "ShareA",
+                remotePath: "VNs/GameA",
+                username: serverA.username,
+                domain: serverA.domain,
+                isGuest: false,
+                hasCustomAddress: false
+            )
+        )
+        let gCustom = GameEntry(
+            displayName: "Game A Custom",
+            folderName: "GameACustom",
+            remoteSource: SMBGameSource(
+                serverID: serverA.id,
+                host: "10.0.0.99",
+                port: 1445,
+                share: "ShareA",
+                remotePath: "VNs/Custom",
+                username: "customUser",
+                domain: "CUSTOM",
+                isGuest: false,
+                hasCustomAddress: true
+            )
+        )
+        let gOtherServer = GameEntry(
+            displayName: "Game B",
+            folderName: "GameB",
+            remoteSource: SMBGameSource(
+                serverID: serverB.id,
+                host: serverB.host,
+                port: serverB.port,
+                share: "ShareB",
+                remotePath: "VNs/GameB",
+                username: serverB.username,
+                domain: serverB.domain,
+                isGuest: false,
+                hasCustomAddress: false
+            )
+        )
+        try store.saveGames([gLinked, gCustom, gOtherServer])
+
+        var editedA = serverA
+        editedA.host = "192.168.1.55"
+        editedA.port = 10445
+        editedA.username = "userA2"
+        _ = try store.upsertSMBServer(editedA, password: "pwA2")
+
+        let afterServerEdit = store.loadGames()
+        let updatedLinked = try #require(afterServerEdit.first(where: { $0.id == gLinked.id })?.remoteSource)
+        #expect(updatedLinked.host == "192.168.1.55")
+        #expect(updatedLinked.port == 10445)
+        #expect(updatedLinked.username == "userA2")
+        #expect(store.smbPassword(for: updatedLinked) == "pwA2")
+
+        let untouchedCustom = try #require(afterServerEdit.first(where: { $0.id == gCustom.id })?.remoteSource)
+        #expect(untouchedCustom.host == "10.0.0.99")
+        #expect(untouchedCustom.port == 1445)
+        #expect(untouchedCustom.hasCustomAddress == true)
+
+        let untouchedOther = try #require(afterServerEdit.first(where: { $0.id == gOtherServer.id })?.remoteSource)
+        #expect(untouchedOther.host == "192.168.1.20")
+        #expect(untouchedOther.port == 445)
+        #expect(store.smbPassword(for: untouchedOther) == "pwB")
+
+        // Edit individual game's path + custom credentials without modifying Server A.
+        var editedGameSrc = updatedLinked
+        editedGameSrc.host = "192.168.2.80"
+        editedGameSrc.remotePath = "/NewFolder/GameA/"
+        editedGameSrc.hasCustomAddress = true
+        editedGameSrc.username = "overrideUser"
+        let afterGameEdit = try store.updateGameSMBSource(gLinked.id, source: editedGameSrc, customPassword: "gameSecret")
+        let finalLinked = try #require(afterGameEdit.first(where: { $0.id == gLinked.id })?.remoteSource)
+        #expect(finalLinked.host == "192.168.2.80")
+        #expect(finalLinked.remotePath == "NewFolder/GameA")
+        #expect(finalLinked.hasCustomAddress == true)
+        #expect(finalLinked.credentialID != nil)
+        #expect(store.smbPassword(for: finalLinked) == "gameSecret")
+        #expect(store.smbPassword(for: editedA.id) == "pwA2")
+
+        // Favorites & legacy SMBGameSource decoding defaults.
+        var settings = AppSettings()
+        settings.smbFavoriteFolders = [
+            SMBFavoriteFolder(serverID: editedA.id, share: "ShareA", path: "VNs", displayName: "VNs")
+        ]
+        try store.saveSettings(settings)
+        #expect(store.loadSettings().smbFavoriteFolders.count == 1)
+
+        let legacySourceJSON = Data(#"{"serverID":"\#(serverA.id.uuidString)","host":"1.2.3.4","share":"S","remotePath":"P"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(SMBGameSource.self, from: legacySourceJSON)
+        #expect(decodedLegacy.hasCustomAddress == false)
+        #expect(decodedLegacy.credentialID == nil)
+        #expect(decodedLegacy.port == 445)
+    }
+
     @Test("SaveSlot.renpySlotName strips .save suffix and AppSettings defaults quick bar hidden")
     func slotNameAndQuickBarDefaults() throws {
         let now = Date()

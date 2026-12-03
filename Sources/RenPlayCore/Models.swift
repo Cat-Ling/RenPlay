@@ -263,6 +263,31 @@ public struct SMBServerProfile: Codable, Sendable, Identifiable, Hashable {
     }
 }
 
+public struct SMBFavoriteFolder: Codable, Sendable, Identifiable, Hashable {
+    public var id: UUID
+    public var serverID: UUID
+    public var share: String
+    public var path: String
+    public var displayName: String
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        serverID: UUID,
+        share: String,
+        path: String,
+        displayName: String,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.serverID = serverID
+        self.share = share
+        self.path = path
+        self.displayName = displayName
+        self.createdAt = createdAt
+    }
+}
+
 public struct SMBGameSource: Codable, Sendable, Equatable, Hashable {
     public var serverID: UUID
     public var host: String
@@ -273,6 +298,8 @@ public struct SMBGameSource: Codable, Sendable, Equatable, Hashable {
     public var domain: String
     public var isGuest: Bool
     public var lastSyncedAt: Date
+    public var hasCustomAddress: Bool
+    public var credentialID: UUID?
 
     public init(
         serverID: UUID,
@@ -283,7 +310,9 @@ public struct SMBGameSource: Codable, Sendable, Equatable, Hashable {
         username: String = "",
         domain: String = "",
         isGuest: Bool = true,
-        lastSyncedAt: Date = Date()
+        lastSyncedAt: Date = Date(),
+        hasCustomAddress: Bool = false,
+        credentialID: UUID? = nil
     ) {
         self.serverID = serverID
         self.host = host
@@ -294,6 +323,23 @@ public struct SMBGameSource: Codable, Sendable, Equatable, Hashable {
         self.domain = domain
         self.isGuest = isGuest
         self.lastSyncedAt = lastSyncedAt
+        self.hasCustomAddress = hasCustomAddress
+        self.credentialID = credentialID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        serverID = try c.decode(UUID.self, forKey: .serverID)
+        host = try c.decode(String.self, forKey: .host)
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 445
+        share = try c.decode(String.self, forKey: .share)
+        remotePath = try c.decode(String.self, forKey: .remotePath)
+        username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
+        domain = try c.decodeIfPresent(String.self, forKey: .domain) ?? ""
+        isGuest = try c.decodeIfPresent(Bool.self, forKey: .isGuest) ?? true
+        lastSyncedAt = try c.decodeIfPresent(Date.self, forKey: .lastSyncedAt) ?? Date()
+        hasCustomAddress = try c.decodeIfPresent(Bool.self, forKey: .hasCustomAddress) ?? false
+        credentialID = try c.decodeIfPresent(UUID.self, forKey: .credentialID)
     }
 }
 
@@ -725,6 +771,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var virtualMouseSpeed: Double
     public var screenshotDestination: ScreenshotDestination
     public var gestures: GestureProfile
+    public var smbFavoriteFolders: [SMBFavoriteFolder]
 
     public init(
         defaultEngineStrategy: EngineSelectionStrategy = .accurate,
@@ -750,7 +797,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         showQuickBar: Bool = false,
         virtualMouseSpeed: Double = 1.0,
         screenshotDestination: ScreenshotDestination = .documents,
-        gestures: GestureProfile = GestureProfile()
+        gestures: GestureProfile = GestureProfile(),
+        smbFavoriteFolders: [SMBFavoriteFolder] = []
     ) {
         self.defaultEngineStrategy = defaultEngineStrategy
         self.autoBackupCount = autoBackupCount
@@ -776,6 +824,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.virtualMouseSpeed = virtualMouseSpeed
         self.screenshotDestination = screenshotDestination
         self.gestures = gestures
+        self.smbFavoriteFolders = smbFavoriteFolders
     }
 
     public init(from decoder: Decoder) throws {
@@ -804,5 +853,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
         virtualMouseSpeed = try c.decodeIfPresent(Double.self, forKey: .virtualMouseSpeed) ?? 1.0
         screenshotDestination = try c.decodeIfPresent(ScreenshotDestination.self, forKey: .screenshotDestination) ?? .documents
         gestures = try c.decodeIfPresent(GestureProfile.self, forKey: .gestures) ?? GestureProfile()
+        smbFavoriteFolders = try c.decodeIfPresent([SMBFavoriteFolder].self, forKey: .smbFavoriteFolders) ?? []
     }
 }

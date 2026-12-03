@@ -15,15 +15,26 @@ os.system = lambda cmd: 0
 
 _ALLOW_NETWORK = os.environ.get("RENPY_ALLOW_NETWORK", "0") == "1"
 if not _ALLOW_NETWORK:
+    import errno
     _orig_connect = socket.socket.connect
+    _orig_connect_ex = socket.socket.connect_ex
+
+    def _is_loopback_address(address):
+        host = address[0] if isinstance(address, tuple) and len(address) > 0 else ""
+        return host in ("127.0.0.1", "::1", "localhost")
 
     def _blocked_connect(self, address, *args, **kwargs):
-        host = address[0] if isinstance(address, tuple) and len(address) > 0 else ""
-        if host in ("127.0.0.1", "::1", "localhost"):
+        if _is_loopback_address(address):
             return _orig_connect(self, address, *args, **kwargs)
         raise socket.error("Network access disabled by RenPlay")
 
+    def _blocked_connect_ex(self, address, *args, **kwargs):
+        if _is_loopback_address(address):
+            return _orig_connect_ex(self, address, *args, **kwargs)
+        return getattr(errno, "EACCES", 13)
+
     socket.socket.connect = _blocked_connect
+    socket.socket.connect_ex = _blocked_connect_ex
 
 _GAME_ROOT = os.environ.get("RENPY_GAME_DIRECTORY", "")
 if _GAME_ROOT and os.path.isdir(_GAME_ROOT):

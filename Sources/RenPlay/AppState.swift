@@ -214,6 +214,7 @@ public final class AppState {
     public func saveSMBServer(_ server: SMBServerProfile, password: String) {
         do {
             smbServers = try libraryStore.upsertSMBServer(server, password: password)
+            games = libraryStore.loadGames()
         } catch {
             activeError = error.localizedDescription
         }
@@ -222,9 +223,71 @@ public final class AppState {
     public func deleteSMBServer(_ server: SMBServerProfile) {
         do {
             smbServers = try libraryStore.deleteSMBServer(server)
+            let before = appSettings.smbFavoriteFolders.count
+            appSettings.smbFavoriteFolders.removeAll { $0.serverID == server.id }
+            if appSettings.smbFavoriteFolders.count != before {
+                saveAppSettings()
+            }
         } catch {
             activeError = error.localizedDescription
         }
+    }
+
+    public func updateGameSMBSource(
+        _ game: GameEntry,
+        source: SMBGameSource,
+        customPassword: String? = nil,
+        resync: Bool
+    ) async -> Bool {
+        do {
+            let updatedGames = try libraryStore.updateGameSMBSource(game.id, source: source, customPassword: customPassword)
+            games = updatedGames
+            if resync, let updated = updatedGames.first(where: { $0.id == game.id }) {
+                await refreshRemoteSMBGame(updated)
+            }
+            return true
+        } catch {
+            showError(error.localizedDescription, title: "SMB Update Failed")
+            return false
+        }
+    }
+
+    public func isFavoriteSMBFolder(serverID: UUID, share: String, path: String) -> Bool {
+        let normalizedPath = SMBClient.normalizeRelativePath(path)
+        return appSettings.smbFavoriteFolders.contains {
+            $0.serverID == serverID
+                && $0.share.caseInsensitiveCompare(share) == .orderedSame
+                && $0.path == normalizedPath
+        }
+    }
+
+    public func toggleFavoriteSMBFolder(
+        server: SMBServerProfile,
+        share: String,
+        path: String,
+        displayName: String? = nil
+    ) {
+        let normalizedPath = SMBClient.normalizeRelativePath(path)
+        if let idx = appSettings.smbFavoriteFolders.firstIndex(where: {
+            $0.serverID == server.id
+                && $0.share.caseInsensitiveCompare(share) == .orderedSame
+                && $0.path == normalizedPath
+        }) {
+            appSettings.smbFavoriteFolders.remove(at: idx)
+        } else {
+            let fallbackName = normalizedPath.isEmpty
+                ? share
+                : (normalizedPath.split(separator: "/").last.map(String.init) ?? share)
+            let cleaned = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let entry = SMBFavoriteFolder(
+                serverID: server.id,
+                share: share,
+                path: normalizedPath,
+                displayName: (cleaned?.isEmpty == false) ? cleaned! : fallbackName
+            )
+            appSettings.smbFavoriteFolders.append(entry)
+        }
+        saveAppSettings()
     }
 
     public func importRemoteSMBGame(

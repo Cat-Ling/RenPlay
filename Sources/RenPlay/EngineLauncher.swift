@@ -132,7 +132,7 @@ public final class EngineLauncher {
 
         if let remote = game.remoteSource {
             statusUpdate("Connecting to \(remote.host)/\(remote.share)...")
-            let password = libraryStore.smbPassword(for: remote.serverID)
+            let password = libraryStore.smbPassword(for: remote)
             let connectError: String? = await Task.detached(priority: .userInitiated) {
                 var errBuf = [CChar](repeating: 0, count: 512)
                 let rc: Int32 = remote.host.withCString { cHost in
@@ -202,7 +202,7 @@ public final class EngineLauncher {
         }
 
         let sdlVersion = engine.sdlVersion.uppercased().contains("3") ? 3 : 2
-        let allowNetwork = (game.settings.allowNetwork || appSettings.globalAllowNetwork) ? 1 : 0
+        let allowNetwork = (useGlobal ? appSettings.globalAllowNetwork : game.settings.allowNetwork) ? 1 : 0
         let devMode = (!safeMode && (useGlobal ? appSettings.globalDeveloperMode : game.settings.developerMode)) ? 1 : 0
         let enableConsole = (!safeMode && (useGlobal ? appSettings.globalEnableConsole : game.settings.enableConsole)) ? 1 : 0
         let forceRollback = (!safeMode && (useGlobal ? appSettings.globalForceRollback : game.settings.forceRollback)) ? 1 : 0
@@ -388,13 +388,14 @@ public final class EngineLauncher {
             screenshotDestMode: screenshotDestMode,
             initialGestures: initialGestures,
             isSafeMode: isSafeMode,
-            onPersistSettings: { newOpacity, newFPS, newQuickBar, newMouseSpeed, newScreenshotMode in
+            onPersistSettings: { newOpacity, newFPS, newQuickBar, newMouseSpeed, newScreenshotMode, newVolume in
                 var current = store.loadSettings()
                 current.overlayOpacity = newOpacity
                 current.showFPSOverlay = newFPS
                 current.showQuickBar = newQuickBar
                 current.virtualMouseSpeed = newMouseSpeed
                 current.screenshotDestination = ScreenshotDestination(bridgeMode: Int32(newScreenshotMode))
+                current.renpyMasterVolume = newVolume
                 try? store.saveSettings(current)
             },
             onPersistGestures: { newGestures in
@@ -454,15 +455,26 @@ public final class EngineLauncher {
 
     _ALLOW_NETWORK = os.environ.get("RENPY_ALLOW_NETWORK", "0") == "1"
     if not _ALLOW_NETWORK:
+        import errno
         _orig_connect = socket.socket.connect
+        _orig_connect_ex = socket.socket.connect_ex
+
+        def _is_loopback_address(address):
+            host = address[0] if isinstance(address, tuple) and len(address) > 0 else ""
+            return host in ("127.0.0.1", "::1", "localhost")
 
         def _blocked_connect(self, address, *args, **kwargs):
-            host = address[0] if isinstance(address, tuple) and len(address) > 0 else ""
-            if host in ("127.0.0.1", "::1", "localhost"):
+            if _is_loopback_address(address):
                 return _orig_connect(self, address, *args, **kwargs)
             raise socket.error("Network access disabled by RenPlay")
 
+        def _blocked_connect_ex(self, address, *args, **kwargs):
+            if _is_loopback_address(address):
+                return _orig_connect_ex(self, address, *args, **kwargs)
+            return getattr(errno, "EACCES", 13)
+
         socket.socket.connect = _blocked_connect
+        socket.socket.connect_ex = _blocked_connect_ex
 
     _GAME_ROOT = os.environ.get("RENPY_GAME_DIRECTORY", "")
     if _GAME_ROOT and os.path.isdir(_GAME_ROOT):
@@ -1080,6 +1092,26 @@ public final class EngineLauncher {
         except Exception:
             pass
 
+        _force_rollback = (not _renplay_safe_mode) and (_renplay_os.environ.get("RENPY_FORCE_ROLLBACK") == "1")
+        _force_skip = (not _renplay_safe_mode) and (_renplay_os.environ.get("RENPY_FORCE_SKIP") == "1")
+
+        def _renplay_enforce_rollback_skip():
+            if _force_rollback:
+                try:
+                    config.rollback_enabled = True
+                    if getattr(config, "hard_rollback_limit", 0) < 256:
+                        config.hard_rollback_limit = 256
+                    renpy.store._rollback = True
+                except Exception:
+                    pass
+            if _force_skip:
+                try:
+                    config.allow_skipping = True
+                    config.skip_indicator = True
+                    renpy.store._skipping = True
+                except Exception:
+                    pass
+
         if _renplay_safe_mode:
             try:
                 config.image_cache_size_mb = 64
@@ -1093,13 +1125,14 @@ public final class EngineLauncher {
                 config.developer = True
             if _renplay_os.environ.get("RENPY_ENABLE_CONSOLE") == "1":
                 config.console = True
-            if _renplay_os.environ.get("RENPY_FORCE_ROLLBACK") == "1":
-                config.rollback_enabled = True
-                if getattr(config, "hard_rollback_limit", 0) < 256:
-                    config.hard_rollback_limit = 256
-            if _renplay_os.environ.get("RENPY_FORCE_SKIP") == "1":
-                config.allow_skipping = True
-                config.skip_indicator = True
+            _renplay_enforce_rollback_skip()
+            if _force_rollback or _force_skip:
+                for _cb_list in (getattr(config, "start_callbacks", None), getattr(config, "after_load_callbacks", None)):
+                    try:
+                        if _cb_list is not None and _renplay_enforce_rollback_skip not in _cb_list:
+                            _cb_list.append(_renplay_enforce_rollback_skip)
+                    except Exception:
+                        pass
             if _renplay_os.environ.get("RENPY_FORCE_UNSEEN_SKIP") == "1":
                 preferences.skip_unseen = True
 
@@ -1187,6 +1220,11 @@ public final class EngineLauncher {
                         preferences.text_box_opacity = 0.35
                     elif hasattr(preferences, "text_box_opacity"):
                         preferences.text_box_opacity = 1.0
+                except Exception:
+                    pass
+                try:
+                    if not getattr(renpy.game.context(), "init_phase", False):
+                        renpy.style.rebuild()
                 except Exception:
                     pass
                 renpy.exports.restart_interaction()
@@ -1591,21 +1629,37 @@ public final class EngineLauncher {
                     preferences.volumes["main"] = val
                 return
             if op == "set_transparent_textbox":
+                if _renplay_safe_mode:
+                    return
                 _renplay_apply_transparent_textbox(bool(req.get("enabled", False)))
                 return
             if op == "open_console":
+                if _renplay_safe_mode:
+                    return
                 try:
+                    if getattr(_console, "console", None) is None and hasattr(_console, "DebugConsole"):
+                        config.console = True
+                        _console.console = _console.DebugConsole()
                     _console.enter()
+                except _renplay_control_exceptions:
+                    raise
                 except Exception:
                     pass
                 return
             if op == "reload_script":
+                if _renplay_safe_mode:
+                    return
                 try:
                     renpy.exports.reload_script()
+                except _renplay_control_exceptions:
+                    raise
                 except Exception:
                     pass
                 return
             if op == "set_variants":
+                if _renplay_safe_mode:
+                    _renplay_post_rpc_reply_obj({"op": "set_variants", "ok": False, "error": "Disabled in Safe Mode"})
+                    return
                 variants = req.get("variants", [])
                 if isinstance(variants, list) and variants:
                     try:
@@ -1625,6 +1679,9 @@ public final class EngineLauncher {
                         _renplay_post_rpc_reply_obj({"op": "set_variants", "ok": False, "error": str(exc)})
                 return
             if op == "unlock_gallery":
+                if _renplay_safe_mode:
+                    _renplay_post_rpc_reply_obj({"op": "unlock_gallery", "ok": False, "error": "Disabled in Safe Mode"})
+                    return
                 try:
                     p = renpy.game.persistent
                     if getattr(p, "_seen_ever", None) is None or not isinstance(p._seen_ever, dict):
@@ -1825,6 +1882,9 @@ public final class EngineLauncher {
                 _renplay_post_rpc_reply_obj({"op": "list_vars", "scope": scope, "items": items})
                 return
             if op == "set_var":
+                if _renplay_safe_mode:
+                    _renplay_post_rpc_reply_obj({"op": "set_var", "ok": False, "error": "Disabled in Safe Mode"})
+                    return
                 scope = req.get("scope", "store")
                 name = str(req.get("name", ""))
                 kind = str(req.get("kind", "str"))
@@ -1849,6 +1909,8 @@ public final class EngineLauncher {
                     _renplay_post_rpc_reply_obj({"op": "set_var", "ok": False, "error": str(exc)})
                 return
             if op == "toggle_freeze":
+                if _renplay_safe_mode:
+                    return
                 scope = req.get("scope", "store")
                 name = str(req.get("name", ""))
                 key = (scope, name)
@@ -2005,6 +2067,18 @@ public final class EngineLauncher {
                 except Exception:
                     pass
 
+            if not _renplay_safe_mode and (_force_rollback or _force_skip):
+                if _force_rollback and not getattr(renpy.store, "_rollback", True):
+                    try:
+                        renpy.store._rollback = True
+                    except Exception:
+                        pass
+                if _force_skip and not getattr(renpy.store, "_skipping", True):
+                    try:
+                        renpy.store._skipping = True
+                    except Exception:
+                        pass
+
             if _renplay_c_consume_rpc is not None:
                 try:
                     while True:
@@ -2013,6 +2087,8 @@ public final class EngineLauncher {
                             break
                         raw_req = _renplay_rpc_buf.raw[:rn].decode("utf-8", "replace")
                         _renplay_handle_rpc(_renplay_json.loads(raw_req))
+                except _renplay_control_exceptions:
+                    raise
                 except Exception:
                     pass
 

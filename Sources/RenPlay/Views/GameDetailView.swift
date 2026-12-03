@@ -13,6 +13,7 @@ struct GameDetailView: View {
     @State private var saveSlots: [SaveSlot] = []
     @State private var showSettingsSheet = false
     @State private var showSaveLinkSheet = false
+    @State private var showSMBSourceSheet = false
     @State private var pendingDelete: GameEntry?
     @State private var showRenameTitleAlert = false
     @State private var showRenameFolderAlert = false
@@ -270,7 +271,7 @@ struct GameDetailView: View {
                     gameDir: appState.libraryStore.gameDirectory(for: game),
                     screenshotsDir: appState.libraryStore.screenshotDirectory(for: game, documentsDir: appState.documentsDir),
                     remoteSource: game.remoteSource,
-                    remotePassword: game.remoteSource.map { appState.libraryStore.smbPassword(for: $0.serverID) } ?? ""
+                    remotePassword: game.remoteSource.map { appState.libraryStore.smbPassword(for: $0) } ?? ""
                 )
             } label: {
                 quickActionCircle(title: "Gallery", systemImage: "photo.on.rectangle")
@@ -596,17 +597,33 @@ struct GameDetailView: View {
 
     private func networkSourceSection(for game: GameEntry, remote: SMBGameSource) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("smb://\(remote.host)/\(remote.share)/\(remote.remotePath)")
+                    let portPart = remote.port == 445 ? "" : ":\(remote.port)"
+                    let pathPart = remote.remotePath.isEmpty ? "" : "/\(remote.remotePath)"
+                    Text("smb://\(remote.host)\(portPart)/\(remote.share)\(pathPart)")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
-                    Text("Synced \(remote.lastSyncedAt.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    HStack(spacing: 6) {
+                        Text("Synced \(remote.lastSyncedAt.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                        if remote.hasCustomAddress {
+                            Text("• Custom Address")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.blue)
+                        }
+                    }
                 }
                 Spacer()
+                Button("Edit") {
+                    showSMBSourceSheet = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isImporting)
+
                 Button("Sync") {
                     Task { await appState.refreshRemoteSMBGame(game) }
                 }
@@ -618,6 +635,9 @@ struct GameDetailView: View {
         .padding(14)
         .background(Color(.secondarySystemGroupedBackground))
         .clipShape(.rect(cornerRadius: 12))
+        .sheet(isPresented: $showSMBSourceSheet) {
+            SMBGameSourceEditorSheet(appState: appState, gameID: gameID)
+        }
     }
 
     private func reloadSaves() {
@@ -661,6 +681,7 @@ struct GameSettingsSheet: View {
     let gameID: UUID
     @Environment(\.dismiss) private var dismiss
     @State private var showVariantPicker = false
+    @State private var showSMBSourceEditor = false
 
     private var game: GameEntry? {
         appState.games.first(where: { $0.id == gameID })
@@ -715,28 +736,48 @@ struct GameSettingsSheet: View {
                         )
                     }
 
-                    Section("Ren'Py Options") {
+                    if game.remoteSource != nil {
+                        Section("Network Source") {
+                            Button("Edit SMB Address & Path...") {
+                                showSMBSourceEditor = true
+                            }
+                        }
+                    }
+
+                    Section {
+                        let safeMode = binding.wrappedValue.settings.safeMode
+                        let useGlobal = binding.wrappedValue.settings.useGlobalSettings
                         Toggle("Use Global Settings", isOn: binding.settings.useGlobalSettings)
 
                         Group {
                             Toggle("Developer Mode", isOn: runtimeBoolBinding(binding, \.developerMode, global: appState.appSettings.globalDeveloperMode))
                             Toggle("Enable Console", isOn: runtimeBoolBinding(binding, \.enableConsole, global: appState.appSettings.globalEnableConsole))
-                            Toggle("Use Less Memory", isOn: runtimeBoolBinding(binding, \.lowMemoryMode, global: appState.appSettings.globalLowMemory))
-                            Toggle("Less Screen Updates", isOn: runtimeBoolBinding(binding, \.lessScreenUpdates, global: appState.appSettings.globalLessUpdates))
+                            Toggle("Use Less Memory", isOn: safeMode ? .constant(true) : runtimeBoolBinding(binding, \.lowMemoryMode, global: appState.appSettings.globalLowMemory))
                             Toggle("Force Rollback", isOn: runtimeBoolBinding(binding, \.forceRollback, global: appState.appSettings.globalForceRollback))
                             Toggle("Force Skip", isOn: runtimeBoolBinding(binding, \.forceSkip, global: appState.appSettings.globalForceSkip))
                             Toggle("Skip Unseen Text", isOn: runtimeBoolBinding(binding, \.forceUnseenSkip, global: appState.appSettings.globalForceUnseenSkip))
                             Toggle("Transparent Textboxes", isOn: runtimeBoolBinding(binding, \.transparentTextboxes, global: appState.appSettings.globalTransparentTextboxes))
-                            Toggle("Allow Network Access", isOn: binding.settings.allowNetwork)
                             Toggle("Compatibility Patches", isOn: runtimeBoolBinding(binding, \.compatibilityPatches, global: appState.appSettings.globalCompatibilityPatches))
                             Toggle("Override Device Variant", isOn: runtimeBoolBinding(binding, \.overrideDeviceVariant, global: appState.appSettings.globalOverrideVariant))
                         }
-                        .disabled(binding.wrappedValue.settings.useGlobalSettings)
+                        .disabled(useGlobal || safeMode)
+
+                        Group {
+                            Toggle("Less Screen Updates", isOn: runtimeBoolBinding(binding, \.lessScreenUpdates, global: appState.appSettings.globalLessUpdates))
+                            Toggle("Allow Network Access", isOn: runtimeBoolBinding(binding, \.allowNetwork, global: appState.appSettings.globalAllowNetwork))
+                        }
+                        .disabled(useGlobal)
 
                         Button("Select Variants") {
                             showVariantPicker = true
                         }
-                        .disabled(binding.wrappedValue.settings.useGlobalSettings || !binding.wrappedValue.settings.overrideDeviceVariant)
+                        .disabled(useGlobal || safeMode || !(useGlobal ? appState.appSettings.globalOverrideVariant : binding.wrappedValue.settings.overrideDeviceVariant))
+                    } header: {
+                        Text("Ren'Py Options")
+                    } footer: {
+                        if binding.wrappedValue.settings.safeMode {
+                            Text("Safe Mode locks Use Less Memory ON and disables Compatibility Patches, device variants, and runtime overrides for this game.")
+                        }
                     }
                 }
                 .navigationTitle("Game Settings")
@@ -748,6 +789,9 @@ struct GameSettingsSheet: View {
                 }
                 .sheet(isPresented: $showVariantPicker) {
                     VariantSelectionSheet(selectedVariants: binding.settings.selectedVariants)
+                }
+                .sheet(isPresented: $showSMBSourceEditor) {
+                    SMBGameSourceEditorSheet(appState: appState, gameID: gameID)
                 }
             }
         }
@@ -880,6 +924,232 @@ struct SessionLogViewer: View {
             logText = content
         } else {
             logText = ""
+        }
+    }
+}
+
+struct SMBGameSourceEditorSheet: View {
+    @Bindable var appState: AppState
+    let gameID: UUID
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var host = ""
+    @State private var portText = "445"
+    @State private var share = ""
+    @State private var remotePath = ""
+    @State private var followServerAddress = true
+    @State private var useCustomCredentials = false
+    @State private var isGuest = true
+    @State private var username = ""
+    @State private var password = ""
+    @State private var domain = ""
+    @State private var isSaving = false
+    @State private var loaded = false
+
+    private var game: GameEntry? {
+        appState.games.first(where: { $0.id == gameID })
+    }
+
+    private var linkedServer: SMBServerProfile? {
+        guard let serverID = game?.remoteSource?.serverID else { return nil }
+        return appState.smbServers.first(where: { $0.id == serverID })
+    }
+
+    private var trimmedHost: String {
+        host.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedShare: String {
+        share.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var parsedPort: Int {
+        let p = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 445
+        return (1...65535).contains(p) ? p : 445
+    }
+
+    var body: some View {
+        NavigationStack {
+            if let game, let existingSource = game.remoteSource {
+                Form {
+                    if let linkedServer {
+                        Section {
+                            Toggle("Follow Saved Server Address", isOn: $followServerAddress)
+                                .onChange(of: followServerAddress) { _, follow in
+                                    if follow {
+                                        host = linkedServer.host
+                                        portText = String(linkedServer.port)
+                                    }
+                                }
+                        } footer: {
+                            Text("Linked server: \(linkedServer.displayName) (\(linkedServer.host):\(linkedServer.port)). Changing host or port manually stops automatic server address updates.")
+                        }
+                    }
+
+                    Section("SMB Location") {
+                        TextField("Host or IP", text: $host)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        TextField("Port", text: $portText)
+                            .keyboardType(.numberPad)
+                        TextField("Share Name", text: $share)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Game Folder Path on Share", text: $remotePath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    .onChange(of: host) { _, newHost in
+                        if let linkedServer,
+                           newHost.trimmingCharacters(in: .whitespacesAndNewlines) != linkedServer.host {
+                            followServerAddress = false
+                        }
+                    }
+                    .onChange(of: portText) { _, newPort in
+                        if let linkedServer,
+                           (Int(newPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 445) != linkedServer.port {
+                            followServerAddress = false
+                        }
+                    }
+
+                    Section {
+                        if linkedServer != nil {
+                            Toggle("Custom Game Credentials", isOn: $useCustomCredentials)
+                        }
+                        if useCustomCredentials || linkedServer == nil {
+                            Toggle("Guest / Anonymous Login", isOn: $isGuest)
+                            if !isGuest {
+                                TextField("Username", text: $username)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                SecureField("Password", text: $password)
+                                TextField("Workgroup / Domain (optional)", text: $domain)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            }
+                        } else if let linkedServer {
+                            Text("Using credentials from \(linkedServer.displayName) (\(linkedServer.isGuest ? "Guest" : linkedServer.username))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } header: {
+                        Text("Authentication")
+                    }
+
+                    Section {
+                        Button {
+                            applyChanges(for: game, existing: existingSource, resync: true)
+                        } label: {
+                            if isSaving {
+                                HStack {
+                                    ProgressView()
+                                    Text("Syncing...")
+                                }
+                            } else {
+                                Text("Save & Sync Scripts")
+                            }
+                        }
+                        .disabled(trimmedHost.isEmpty || trimmedShare.isEmpty || isSaving)
+
+                        Button("Save Source Only") {
+                            applyChanges(for: game, existing: existingSource, resync: false)
+                        }
+                        .disabled(trimmedHost.isEmpty || trimmedShare.isEmpty || isSaving)
+                    } footer: {
+                        Text("Use Save & Sync Scripts when changing the share or folder path so RenPlay refreshes the remote file index.")
+                    }
+                }
+                .navigationTitle("Edit SMB Source")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Cancel") { dismiss() }
+                    }
+                }
+                .onAppear {
+                    guard !loaded else { return }
+                    loaded = true
+                    host = existingSource.host
+                    portText = String(existingSource.port)
+                    share = existingSource.share
+                    remotePath = existingSource.remotePath
+                    followServerAddress = linkedServer != nil && !existingSource.hasCustomAddress
+                    useCustomCredentials = existingSource.credentialID != nil || linkedServer == nil
+                    isGuest = existingSource.isGuest
+                    username = existingSource.username
+                    domain = existingSource.domain
+                    password = appState.libraryStore.smbPassword(for: existingSource)
+                }
+            } else {
+                ContentUnavailableView("No SMB Source", systemImage: "externaldrive.badge.xmark")
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Close") { dismiss() }
+                        }
+                    }
+            }
+        }
+    }
+
+    private func applyChanges(for game: GameEntry, existing: SMBGameSource, resync: Bool) {
+        let serverMatches = linkedServer.map {
+            trimmedHost == $0.host && parsedPort == $0.port
+        } ?? false
+        let customAddress = !followServerAddress || !serverMatches
+
+        let effUser: String
+        let effDomain: String
+        let effGuest: Bool
+        let credID: UUID?
+        let customPass: String?
+
+        if useCustomCredentials || linkedServer == nil {
+            effGuest = isGuest
+            effUser = isGuest ? "" : username.trimmingCharacters(in: .whitespacesAndNewlines)
+            effDomain = isGuest ? "" : domain.trimmingCharacters(in: .whitespacesAndNewlines)
+            credID = existing.credentialID ?? UUID()
+            customPass = isGuest ? "" : password
+        } else if let linkedServer {
+            effGuest = linkedServer.isGuest
+            effUser = linkedServer.username
+            effDomain = linkedServer.domain
+            credID = nil
+            customPass = nil
+        } else {
+            effGuest = existing.isGuest
+            effUser = existing.username
+            effDomain = existing.domain
+            credID = existing.credentialID
+            customPass = nil
+        }
+
+        let updated = SMBGameSource(
+            serverID: existing.serverID,
+            host: trimmedHost,
+            port: parsedPort,
+            share: trimmedShare,
+            remotePath: SMBClient.normalizeRelativePath(remotePath),
+            username: effUser,
+            domain: effDomain,
+            isGuest: effGuest,
+            lastSyncedAt: existing.lastSyncedAt,
+            hasCustomAddress: customAddress,
+            credentialID: credID
+        )
+
+        isSaving = true
+        Task {
+            let ok = await appState.updateGameSMBSource(
+                game,
+                source: updated,
+                customPassword: customPass,
+                resync: resync
+            )
+            isSaving = false
+            if ok {
+                dismiss()
+            }
         }
     }
 }

@@ -198,15 +198,43 @@ public final class LibraryStore: @unchecked Sendable {
         try data.write(to: smbServersFileURL, options: .atomic)
     }
 
+    @discardableResult
     public func upsertSMBServer(_ server: SMBServerProfile, password: String) throws -> [SMBServerProfile] {
         var servers = loadSMBServers()
+        let isEditingExisting: Bool
         if let idx = servers.firstIndex(where: { $0.id == server.id }) {
             servers[idx] = server
+            isEditingExisting = true
         } else {
             servers.append(server)
+            isEditingExisting = false
         }
         try saveSMBServers(servers)
         credentialStore.setPassword(password, forServerID: server.id)
+
+        if isEditingExisting {
+            var games = loadGames()
+            var changed = false
+            for idx in games.indices {
+                guard var src = games[idx].remoteSource,
+                      src.serverID == server.id,
+                      !src.hasCustomAddress else {
+                    continue
+                }
+                src.host = server.host
+                src.port = server.port
+                if src.credentialID == nil {
+                    src.username = server.username
+                    src.domain = server.domain
+                    src.isGuest = server.isGuest
+                }
+                games[idx].remoteSource = src
+                changed = true
+            }
+            if changed {
+                try saveGames(games)
+            }
+        }
         return servers
     }
 
@@ -220,6 +248,44 @@ public final class LibraryStore: @unchecked Sendable {
 
     public func smbPassword(for serverID: UUID) -> String {
         credentialStore.password(forServerID: serverID)
+    }
+
+    public func smbPassword(for source: SMBGameSource) -> String {
+        credentialStore.password(forServerID: source.credentialID ?? source.serverID)
+    }
+
+    @discardableResult
+    public func updateGameSMBSource(
+        _ gameID: UUID,
+        source: SMBGameSource,
+        customPassword: String? = nil
+    ) throws -> [GameEntry] {
+        var games = loadGames()
+        guard let idx = games.firstIndex(where: { $0.id == gameID }) else {
+            throw SMBError.invalidConfiguration("Selected game could not be found in the library.")
+        }
+        let previousCredID = games[idx].remoteSource?.credentialID
+        var updatedSource = source
+        updatedSource.remotePath = SMBClient.normalizeRelativePath(source.remotePath)
+        updatedSource.host = source.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        updatedSource.share = source.share.trimmingCharacters(in: .whitespacesAndNewlines)
+        updatedSource.port = (1...65535).contains(source.port) ? source.port : 445
+
+        if let customPassword {
+            let credID = updatedSource.credentialID ?? UUID()
+            updatedSource.credentialID = credID
+            credentialStore.setPassword(customPassword, forServerID: credID)
+        } else if updatedSource.credentialID == nil,
+                  let oldCredID = previousCredID {
+            let stillReferenced = games.contains { $0.id != gameID && $0.remoteSource?.credentialID == oldCredID }
+            if !stillReferenced {
+                credentialStore.deletePassword(forServerID: oldCredID)
+            }
+        }
+
+        games[idx].remoteSource = updatedSource
+        try saveGames(games)
+        return games
     }
 
     public func importRemoteSMBGame(
@@ -299,7 +365,7 @@ public final class LibraryStore: @unchecked Sendable {
             domain: source.domain,
             isGuest: source.isGuest
         )
-        let password = credentialStore.password(forServerID: source.serverID)
+        let password = smbPassword(for: source)
         let localDir = gameDirectory(for: game)
         let normalizedRoot = try SMBClient.prepareStreamedGame(
             server: server,
@@ -328,7 +394,9 @@ public final class LibraryStore: @unchecked Sendable {
             username: source.username,
             domain: source.domain,
             isGuest: source.isGuest,
-            lastSyncedAt: Date()
+            lastSyncedAt: Date(),
+            hasCustomAddress: source.hasCustomAddress,
+            credentialID: source.credentialID
         )
         var games = loadGames()
         if let idx = games.firstIndex(where: { $0.id == game.id }) {
@@ -600,6 +668,10 @@ public final class LibraryStore: @unchecked Sendable {
         var games = loadGames()
         games.removeAll { $0.id == game.id }
         try saveGames(games)
+        if let credID = game.remoteSource?.credentialID,
+           !games.contains(where: { $0.remoteSource?.credentialID == credID }) {
+            credentialStore.deletePassword(forServerID: credID)
+        }
     }
 
     public func listOrphanedSaveGroups() -> [OrphanedSaveGroup] {

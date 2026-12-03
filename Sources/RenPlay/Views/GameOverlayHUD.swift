@@ -25,7 +25,7 @@ final class GameOverlayWindow: UIWindow {
         screenshotDestMode: Int,
         initialGestures: GestureProfile,
         isSafeMode: Bool,
-        onPersistSettings: ((Double, Bool, Bool, Double, Int) -> Void)?,
+        onPersistSettings: ((Double, Bool, Bool, Double, Int, Double) -> Void)?,
         onPersistGestures: ((GestureProfile) -> Void)?
     ) {
         let controller = GameOverlayViewController(
@@ -140,7 +140,7 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
     private var screenshotDestMode: Int
     private var gestures: GestureProfile
     private let isSafeMode: Bool
-    private let onPersistSettings: ((Double, Bool, Bool, Double, Int) -> Void)?
+    private let onPersistSettings: ((Double, Bool, Bool, Double, Int, Double) -> Void)?
     private let onPersistGestures: ((GestureProfile) -> Void)?
     private var selectedRotationMode: Int = Int(renplay_get_preferred_orientation())
 
@@ -186,7 +186,7 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
         screenshotDestMode: Int,
         initialGestures: GestureProfile,
         isSafeMode: Bool,
-        onPersistSettings: ((Double, Bool, Bool, Double, Int) -> Void)?,
+        onPersistSettings: ((Double, Bool, Bool, Double, Int, Double) -> Void)?,
         onPersistGestures: ((GestureProfile) -> Void)?
     ) {
         self.gameID = gameID
@@ -502,6 +502,11 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
         styleCircleButton(variablesBtn, symbol: "wrench.and.screwdriver")
         variablesBtn.addAction(UIAction { [weak self] _ in self?.openModal(.variables) }, for: .touchUpInside)
 
+        for b in [variantsBtn, galleryBtn, variablesBtn] where isSafeMode {
+            b.isEnabled = false
+            b.alpha = 0.42
+        }
+
         for b in [variantsBtn, galleryBtn, progressBtn, variablesBtn] {
             toolGridContainer.addSubview(b)
         }
@@ -531,6 +536,7 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
         volumeSlider.minimumTrackTintColor = .systemBlue
         volumeSlider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.25)
         volumeSlider.addTarget(self, action: #selector(handleVolumeChanged), for: .valueChanged)
+        volumeSlider.addTarget(self, action: #selector(handleVolumeCommit), for: [.touchUpInside, .touchUpOutside, .touchCancel])
 
         let speakerIcon = UIImageView(image: UIImage(systemName: "speaker.wave.2.fill"))
         speakerIcon.tintColor = .white
@@ -584,6 +590,10 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
                 btn.setTitle(txt, for: .normal)
                 btn.setTitleColor(tint, for: .normal)
                 btn.titleLabel?.font = .systemFont(ofSize: 19, weight: .medium)
+            }
+            if isSafeMode && sym == "arrow.clockwise" {
+                btn.isEnabled = false
+                btn.alpha = 0.42
             }
             btn.addAction(UIAction { _ in action() }, for: .touchUpInside)
             stack.addArrangedSubview(btn)
@@ -947,7 +957,7 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
     }
 
     private func persistOverlaySettings() {
-        onPersistSettings?(Double(overlayAlpha), showFPS, showQuickBar, Double(mouseSpeed), screenshotDestMode)
+        onPersistSettings?(Double(overlayAlpha), showFPS, showQuickBar, Double(mouseSpeed), screenshotDestMode, Double(volumeValue))
     }
 
     private func buildSettingsModal() {
@@ -1114,24 +1124,34 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
         modalHeaderIcon.image = UIImage(systemName: "slider.horizontal.3")
         modalTitleLabel.text = "Display & Actions"
 
+        if isSafeMode {
+            let notice = UILabel()
+            notice.text = "Safe Mode is active. Textbox overrides and the developer console are disabled for this session."
+            notice.font = .systemFont(ofSize: 12, weight: .medium)
+            notice.textColor = .systemOrange
+            notice.numberOfLines = 0
+            modalBody.addArrangedSubview(notice)
+        }
+
         let textboxSwitch = UISwitch()
-        textboxSwitch.isOn = transparentTextboxes
+        textboxSwitch.isOn = isSafeMode ? false : transparentTextboxes
+        textboxSwitch.isEnabled = !isSafeMode
         textboxSwitch.addAction(UIAction { [weak self, weak textboxSwitch] _ in
-            guard let self, let textboxSwitch else { return }
+            guard let self, let textboxSwitch, !self.isSafeMode else { return }
             self.transparentTextboxes = textboxSwitch.isOn
             self.sendRPC(["op": "set_transparent_textbox", "enabled": textboxSwitch.isOn])
         }, for: .valueChanged)
         modalBody.addArrangedSubview(makeLabeledRow("Transparent Textbox", control: textboxSwitch))
 
-        let buttonSpecs: [(String, () -> Void)] = [
-            ("Game Menu", { renplay_request_command(Int32(RENPLAY_CMD_GAME_MENU)) }),
-            ("Quick Save", { renplay_request_command(Int32(RENPLAY_CMD_QUICK_SAVE)) }),
-            ("Quick Load", { renplay_request_command(Int32(RENPLAY_CMD_QUICK_LOAD)) }),
-            ("Hide Dialogue", { renplay_request_command(Int32(RENPLAY_CMD_HIDE_UI)) }),
-            ("Screenshot", { renplay_request_command(Int32(RENPLAY_CMD_SCREENSHOT)) }),
-            ("Keyboard", { renplay_request_command(Int32(RENPLAY_CMD_TOGGLE_KEYBOARD)) }),
-            ("Developer Console", { [weak self] in self?.sendRPC(["op": "open_console"]) }),
-            ("Session Logs", { [weak self] in self?.openModal(.logs) }),
+        let buttonSpecs: [(String, Bool, () -> Void)] = [
+            ("Game Menu", true, { renplay_request_command(Int32(RENPLAY_CMD_GAME_MENU)) }),
+            ("Quick Save", true, { renplay_request_command(Int32(RENPLAY_CMD_QUICK_SAVE)) }),
+            ("Quick Load", true, { renplay_request_command(Int32(RENPLAY_CMD_QUICK_LOAD)) }),
+            ("Hide Dialogue", true, { renplay_request_command(Int32(RENPLAY_CMD_HIDE_UI)) }),
+            ("Screenshot", true, { renplay_request_command(Int32(RENPLAY_CMD_SCREENSHOT)) }),
+            ("Keyboard", true, { renplay_request_command(Int32(RENPLAY_CMD_TOGGLE_KEYBOARD)) }),
+            ("Developer Console", !isSafeMode, { [weak self] in self?.sendRPC(["op": "open_console"]) }),
+            ("Session Logs", true, { [weak self] in self?.openModal(.logs) }),
         ]
 
         for rowIdx in stride(from: 0, to: buttonSpecs.count, by: 2) {
@@ -1142,12 +1162,16 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
             for i in rowIdx..<min(rowIdx + 2, buttonSpecs.count) {
                 let spec = buttonSpecs[i]
                 let b = makeSecondaryButton(spec.0) { [weak self] in
-                    spec.1()
+                    spec.2()
                     if spec.0 != "Session Logs" {
                         self?.closeModal()
                         self?.isHUDExpanded = false
                         self?.updateVisibility()
                     }
+                }
+                if !spec.1 {
+                    b.isEnabled = false
+                    b.alpha = 0.45
                 }
                 row.addArrangedSubview(b)
             }
@@ -1310,6 +1334,12 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
             lastVolumeSentAt = now
             sendRPC(["op": "set_volume", "value": Double(volumeValue)])
         }
+    }
+
+    @objc private func handleVolumeCommit() {
+        volumeValue = volumeSlider.value
+        sendRPC(["op": "set_volume", "value": Double(volumeValue)])
+        persistOverlaySettings()
     }
 
     @objc private func handleVarSearchChanged() {

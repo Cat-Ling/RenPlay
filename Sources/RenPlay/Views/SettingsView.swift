@@ -10,7 +10,7 @@ struct SettingsView: View {
     var showDoneButton = false
     @Environment(\.dismiss) private var dismiss
 
-    @State private var cacheSizeBytes: Int64 = 0
+    @State private var totalStorageBytes: Int64 = 0
     @State private var showLicenseSheet = false
     @State private var showSMBBrowser = false
     @State private var copiedDocsPath = false
@@ -78,7 +78,7 @@ struct SettingsView: View {
                         HStack {
                             Text("Storage Manager")
                             Spacer()
-                            Text(ByteCountFormatter.string(fromByteCount: cacheSizeBytes, countStyle: .file))
+                            Text(ByteCountFormatter.string(fromByteCount: totalStorageBytes, countStyle: .file))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -145,7 +145,11 @@ struct SettingsView: View {
                 }
             }
             .onAppear {
-                cacheSizeBytes = appState.launcher.engineCacheSizeBytes()
+                let cache = appState.launcher.engineCacheSizeBytes()
+                totalStorageBytes = appState.libraryStore.computeStorageBreakdown(
+                    engineCacheBytes: cache,
+                    documentsDir: appState.documentsDir
+                ).totalBytes
             }
             .onChange(of: appState.appSettings) {
                 appState.saveAppSettings()

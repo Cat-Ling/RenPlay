@@ -30,6 +30,7 @@ struct LibraryView: View {
     @State private var gamePendingRename: GameEntry?
     @State private var renameText = ""
     @State private var gameSettingsTarget: GameEntry?
+    @State private var smbEditTarget: GameEntry?
     @State private var exportedBackupURL: URL?
 
     private var hasCategorizedGames: Bool {
@@ -150,6 +151,9 @@ struct LibraryView: View {
             }
             .sheet(item: $gameSettingsTarget) { target in
                 GameSettingsSheet(appState: appState, gameID: target.id)
+            }
+            .sheet(item: $smbEditTarget) { target in
+                SMBGameSourceEditorSheet(appState: appState, gameID: target.id)
             }
             .alert("Rename Game", isPresented: Binding(
                 get: { gamePendingRename != nil },
@@ -419,6 +423,11 @@ struct LibraryView: View {
         }
         Button("Game Settings", systemImage: "gearshape") {
             gameSettingsTarget = game
+        }
+        if game.remoteSource != nil {
+            Button("Edit SMB Source...", systemImage: "network") {
+                smbEditTarget = game
+            }
         }
         Button("Rename...", systemImage: "pencil") {
             renameText = game.displayName

@@ -139,9 +139,67 @@ struct SMBBrowserView: View {
     @State private var editorTarget: SMBServerEditorSeed?
     @State private var resolvingName: String?
 
+    private var resolvedFavorites: [(favorite: SMBFavoriteFolder, server: SMBServerProfile)] {
+        appState.appSettings.smbFavoriteFolders.compactMap { fav in
+            guard let server = appState.smbServers.first(where: { $0.id == fav.serverID }) else { return nil }
+            return (fav, server)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                if !resolvedFavorites.isEmpty {
+                    Section("Favorites") {
+                        ForEach(resolvedFavorites, id: \.favorite.id) { item in
+                            NavigationLink {
+                                SMBFolderBrowserView(
+                                    appState: appState,
+                                    server: item.server,
+                                    password: appState.libraryStore.smbPassword(for: item.server.id),
+                                    share: item.favorite.share,
+                                    path: item.favorite.path,
+                                    onDone: { dismiss() }
+                                )
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "star.fill")
+                                        .foregroundStyle(.yellow)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.favorite.displayName)
+                                            .font(.subheadline.weight(.medium))
+                                        let loc = item.favorite.path.isEmpty
+                                            ? "/\(item.favorite.share)"
+                                            : "/\(item.favorite.share)/\(item.favorite.path)"
+                                        Text("\(item.server.displayName) • \(loc)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button("Unpin", role: .destructive) {
+                                    appState.toggleFavoriteSMBFolder(
+                                        server: item.server,
+                                        share: item.favorite.share,
+                                        path: item.favorite.path
+                                    )
+                                }
+                            }
+                            .contextMenu {
+                                Button("Remove from Favorites", systemImage: "star.slash", role: .destructive) {
+                                    appState.toggleFavoriteSMBFolder(
+                                        server: item.server,
+                                        share: item.favorite.share,
+                                        path: item.favorite.path
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Section {
                     if appState.smbServers.isEmpty {
                         Text("No saved SMB servers yet.")
@@ -428,8 +486,52 @@ private struct SMBShareListView: View {
         showHiddenShares ? shares : shares.filter { !$0.isHidden }
     }
 
+    private var serverFavorites: [SMBFavoriteFolder] {
+        appState.appSettings.smbFavoriteFolders.filter { $0.serverID == server.id }
+    }
+
     var body: some View {
         List {
+            if !serverFavorites.isEmpty {
+                Section("Favorites") {
+                    ForEach(serverFavorites) { fav in
+                        NavigationLink {
+                            SMBFolderBrowserView(
+                                appState: appState,
+                                server: server,
+                                password: password,
+                                share: fav.share,
+                                path: fav.path,
+                                onDone: onDone
+                            )
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "star.fill")
+                                    .foregroundStyle(.yellow)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(fav.displayName)
+                                        .font(.subheadline.weight(.medium))
+                                    Text(fav.path.isEmpty ? "/\(fav.share)" : "/\(fav.share)/\(fav.path)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button("Unpin", role: .destructive) {
+                                appState.toggleFavoriteSMBFolder(server: server, share: fav.share, path: fav.path)
+                            }
+                        }
+                        .contextMenu {
+                            Button("Remove from Favorites", systemImage: "star.slash", role: .destructive) {
+                                appState.toggleFavoriteSMBFolder(server: server, share: fav.share, path: fav.path)
+                            }
+                        }
+                    }
+                }
+            }
+
             if isLoading {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -471,14 +573,31 @@ private struct SMBShareListView: View {
                             onDone: onDone
                         )
                     } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Label(share.name, systemImage: "externaldrive.fill")
-                                .font(.body.weight(.medium))
-                            if !share.remark.isEmpty {
-                                Text(share.remark)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Label(share.name, systemImage: "externaldrive.fill")
+                                    .font(.body.weight(.medium))
+                                if !share.remark.isEmpty {
+                                    Text(share.remark)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
+                            if appState.isFavoriteSMBFolder(serverID: server.id, share: share.name, path: "") {
+                                Spacer()
+                                Image(systemName: "star.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.yellow)
+                            }
+                        }
+                    }
+                    .contextMenu {
+                        let isFav = appState.isFavoriteSMBFolder(serverID: server.id, share: share.name, path: "")
+                        Button(
+                            isFav ? "Remove from Favorites" : "Add Share to Favorites",
+                            systemImage: isFav ? "star.slash" : "star"
+                        ) {
+                            appState.toggleFavoriteSMBFolder(server: server, share: share.name, path: "", displayName: share.name)
                         }
                     }
                 }
@@ -562,10 +681,15 @@ private struct SMBFolderBrowserView: View {
     private var existingLibraryGame: GameEntry? {
         let normalized = SMBClient.normalizeRelativePath(path)
         return appState.games.first {
-            $0.remoteSource?.host == server.host
+            ($0.remoteSource?.serverID == server.id
+                || ($0.remoteSource?.host == server.host && $0.remoteSource?.port == server.port))
                 && $0.remoteSource?.share == share
                 && $0.remoteSource?.remotePath == normalized
         }
+    }
+
+    private var isCurrentFolderFavorited: Bool {
+        appState.isFavoriteSMBFolder(serverID: server.id, share: share, path: path)
     }
 
     var body: some View {
@@ -628,11 +752,31 @@ private struct SMBFolderBrowserView: View {
                                     onDone: onDone
                                 )
                             } label: {
-                                Label(item.name, systemImage: "folder.fill")
+                                HStack {
+                                    Label(item.name, systemImage: "folder.fill")
+                                    if appState.isFavoriteSMBFolder(serverID: server.id, share: share, path: item.relativePath) {
+                                        Spacer()
+                                        Image(systemName: "star.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.yellow)
+                                    }
+                                }
                             }
                             .contextMenu {
                                 Button("Add to Library", systemImage: "plus.circle") {
                                     streamFolder(remotePath: item.relativePath, preferredName: item.name)
+                                }
+                                let isFav = appState.isFavoriteSMBFolder(serverID: server.id, share: share, path: item.relativePath)
+                                Button(
+                                    isFav ? "Remove from Favorites" : "Add to Favorites",
+                                    systemImage: isFav ? "star.slash" : "star"
+                                ) {
+                                    appState.toggleFavoriteSMBFolder(
+                                        server: server,
+                                        share: share,
+                                        path: item.relativePath,
+                                        displayName: item.name
+                                    )
                                 }
                             }
                         } else {
@@ -651,6 +795,22 @@ private struct SMBFolderBrowserView: View {
         }
         .navigationTitle(folderTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    appState.toggleFavoriteSMBFolder(
+                        server: server,
+                        share: share,
+                        path: path,
+                        displayName: folderTitle
+                    )
+                } label: {
+                    Image(systemName: isCurrentFolderFavorited ? "star.fill" : "star")
+                        .foregroundStyle(isCurrentFolderFavorited ? .yellow : .accentColor)
+                }
+                .accessibilityLabel(isCurrentFolderFavorited ? "Remove Favorite" : "Add Favorite")
+            }
+        }
         .overlay {
             if appState.isImporting {
                 ZStack {
