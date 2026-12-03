@@ -18,6 +18,17 @@ public final class SaveManager: Sendable {
         return nil
     }
 
+    private func stripSaveSuffix(_ name: String) -> String {
+        let lower = name.lowercased()
+        if lower.hasSuffix("-lt1.save") {
+            return String(name.dropLast(9))
+        }
+        if lower.hasSuffix(".save") {
+            return String(name.dropLast(5))
+        }
+        return name
+    }
+
     public func listSaves(in saveDir: URL) -> [SaveSlot] {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
@@ -45,13 +56,13 @@ public final class SaveManager: Sendable {
                 label = "Persistent Data"
             } else if lower.hasPrefix("auto-") {
                 kind = .auto
-                label = "Auto " + name.dropFirst(5).replacingOccurrences(of: ".save", with: "")
+                label = "Auto " + stripSaveSuffix(String(name.dropFirst(5)))
             } else if lower.hasPrefix("quick-") {
                 kind = .quick
-                label = "Quick " + name.dropFirst(6).replacingOccurrences(of: ".save", with: "")
+                label = "Quick " + stripSaveSuffix(String(name.dropFirst(6)))
             } else {
                 kind = .manual
-                label = name.replacingOccurrences(of: ".save", with: "")
+                label = stripSaveSuffix(name)
             }
 
             var extraInfo: String?

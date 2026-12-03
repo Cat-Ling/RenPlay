@@ -4,23 +4,59 @@
 # Loaded from renpy/common after game options.rpy so RenPlay runtime toggles,
 # native iOS keyboard/mouse hooks, variable tools, and HUD commands apply across 7.x and 8.x.
 
-init 999 python:
+init 999 python hide:
     import ctypes as _renplay_ctypes
     import json as _renplay_json
     import os as _renplay_os
+    import re as _renplay_re
     import sys as _renplay_sys
     import time as _renplay_time
+    import types as _renplay_types
     import uuid as _renplay_uuid
 
+    _rt_mod = _renplay_sys.modules.get("_renplay_bridge_runtime")
+    if _rt_mod is None:
+        _rt_mod = _renplay_types.ModuleType("_renplay_bridge_runtime")
+        _renplay_sys.modules["_renplay_bridge_runtime"] = _rt_mod
+
+    def _renplay_normalize_slot(raw_slot):
+        s = (raw_slot or "").strip()
+        if not s:
+            return ""
+        lower = s.lower()
+        suffix = getattr(renpy, "savegame_suffix", "-LT1.save")
+        if suffix and lower.endswith(suffix.lower()):
+            s = s[:-len(suffix)]
+        elif lower.endswith("-lt1.save"):
+            s = s[:-9]
+        elif lower.endswith(".save"):
+            s = s[:-5]
+        elif lower.endswith("-lt1"):
+            s = s[:-4]
+        return s
+
+    _norm_autoload = _renplay_normalize_slot(_renplay_os.environ.get("RENPY_AUTO_LOAD", ""))
+    _state = {
+        "pending_autoload": _norm_autoload,
+        "mod_mask": 0,
+        "session_id": str(_renplay_uuid.uuid4()),
+        "session_start": _renplay_time.time(),
+        "last_stats_report": 0.0,
+        "last_stats_flush": 0.0,
+        "frozen_vars": {},
+        "saved_textbox_bg": {},
+    }
+    _rt_mod._state = _state
+
     _renplay_safe_mode = _renplay_os.environ.get("RENPY_SAFE_MODE") == "1"
-    _renplay_pending_autoload = _renplay_os.environ.get("RENPY_AUTO_LOAD", "").strip()
-    _renplay_trust_autoload = False
-    if _renplay_pending_autoload:
+    if _norm_autoload:
+        _renplay_os.environ["RENPY_AUTO_LOAD"] = _norm_autoload
         _renplay_os.environ["RENPY_SKIP_SPLASHSCREEN"] = "1"
+    else:
+        _renplay_os.environ.pop("RENPY_AUTO_LOAD", None)
 
     def _renplay_clear_autoload():
-        global _renplay_pending_autoload
-        _renplay_pending_autoload = ""
+        _state["pending_autoload"] = ""
         _renplay_os.environ.pop("RENPY_AUTO_LOAD", None)
         _renplay_os.environ.pop("RENPY_SKIP_SPLASHSCREEN", None)
 
@@ -29,31 +65,6 @@ init 999 python:
             config.after_load_callbacks.append(_renplay_clear_autoload)
     except Exception:
         pass
-
-    if not _renplay_safe_mode:
-        try:
-            _st_mod = getattr(renpy, "savetoken", None)
-            if _st_mod is not None and hasattr(_st_mod, "check_load") and not getattr(_st_mod, "_renplay_hooked", False):
-                _orig_check_load = _st_mod.check_load
-
-                def _renplay_check_load(log, signatures):
-                    if _renplay_pending_autoload or _renplay_trust_autoload:
-                        try:
-                            _vkeys = getattr(_st_mod, "verifying_keys", None)
-                            _get_keys = getattr(_st_mod, "get_keys_from_signatures", None)
-                            if _vkeys is not None and _get_keys is not None and signatures:
-                                for _k in _get_keys(signatures):
-                                    if _k and _k not in _vkeys:
-                                        _vkeys.append(_k)
-                        except Exception:
-                            pass
-                        return True
-                    return _orig_check_load(log, signatures)
-
-                _st_mod.check_load = _renplay_check_load
-                _st_mod._renplay_hooked = True
-        except Exception:
-            pass
 
     if _renplay_safe_mode:
         try:
@@ -141,23 +152,22 @@ init 999 python:
     except Exception:
         pass
 
-    _renplay_saved_textbox_bg = {}
-
     def _renplay_apply_transparent_textbox(enabled):
+        saved_bg = _state["saved_textbox_bg"]
         try:
             for _sname in ("say_window", "window"):
                 _st = getattr(style, _sname, None)
                 if _st is None:
                     continue
                 if enabled:
-                    if _sname not in _renplay_saved_textbox_bg:
+                    if _sname not in saved_bg:
                         try:
-                            _renplay_saved_textbox_bg[_sname] = _st.background
+                            saved_bg[_sname] = _st.background
                         except Exception:
-                            _renplay_saved_textbox_bg[_sname] = None
+                            saved_bg[_sname] = None
                     _st.background = Solid((0, 0, 0, 96))
-                elif _sname in _renplay_saved_textbox_bg:
-                    _st.background = _renplay_saved_textbox_bg[_sname]
+                elif _sname in saved_bg:
+                    _st.background = saved_bg[_sname]
             try:
                 if enabled:
                     preferences.text_box_opacity = 0.35
@@ -473,13 +483,6 @@ init 999 python:
         except Exception:
             pass
 
-    _renplay_mod_mask = 0
-    _renplay_session_id = str(_renplay_uuid.uuid4())
-    _renplay_session_start = _renplay_time.time()
-    _renplay_last_stats_report = 0.0
-    _renplay_last_stats_flush = 0.0
-    _renplay_frozen_vars = {}
-
     def _renplay_post_key(vk, scancode, down_unicode, mod=0):
         if _renplay_pg is None:
             return
@@ -524,8 +527,8 @@ init 999 python:
         if not save_dir or not _renplay_os.path.isdir(save_dir):
             return
         payload = {
-            "sessionId": _renplay_session_id,
-            "elapsedSeconds": max(0.0, float(_renplay_time.time() - _renplay_session_start)),
+            "sessionId": _state["session_id"],
+            "elapsedSeconds": max(0.0, float(_renplay_time.time() - _state["session_start"])),
             "seenBlocks": int(seen),
             "totalBlocks": int(total),
         }
@@ -612,8 +615,10 @@ init 999 python:
                 p = renpy.game.persistent
                 if getattr(p, "_seen_ever", None) is None or not isinstance(p._seen_ever, dict):
                     p._seen_ever = {}
-                for k in getattr(renpy.game.script, "namemap", {}).keys():
+                namemap = getattr(renpy.game.script, "namemap", {})
+                for k in namemap.keys():
                     p._seen_ever[k] = True
+
                 if getattr(p, "_seen_images", None) is None:
                     try:
                         p._seen_images = {}
@@ -626,47 +631,153 @@ init 999 python:
                 elif isinstance(p._seen_images, set):
                     for ik in imgs.keys():
                         p._seen_images.add(ik)
+
+                audio_count = 0
+                if getattr(p, "_seen_audio", None) is None:
+                    try:
+                        p._seen_audio = {}
+                    except Exception:
+                        pass
+                _audio_exts = (".ogg", ".mp3", ".wav", ".opus", ".flac", ".m4a", ".aac", ".webm")
+                try:
+                    for _dir, _fn in renpy.loader.listdirfiles(common=False, game=True):
+                        if _fn and _fn.lower().endswith(_audio_exts):
+                            if isinstance(getattr(p, "_seen_audio", None), dict):
+                                p._seen_audio[_fn] = True
+                                audio_count += 1
+                            elif isinstance(getattr(p, "_seen_audio", None), set):
+                                p._seen_audio.add(_fn)
+                                audio_count += 1
+                except Exception:
+                    pass
+
                 _gi_cls = getattr(renpy.store, "__GalleryImage", None)
                 if _gi_cls is not None:
                     _gi_cls.check_unlock = lambda self, all_prior: True
                 _gb_cls = getattr(renpy.store, "__GalleryButton", None)
                 if _gb_cls is not None:
                     _gb_cls.check_unlock = lambda self: True
+                _gal_cls = getattr(renpy.store, "Gallery", None)
+                if _gal_cls is not None and hasattr(_gal_cls, "is_unlocked"):
+                    _gal_cls.is_unlocked = lambda self, *args, **kwargs: True
+                _mr_cls = getattr(renpy.store, "MusicRoom", None)
+                if _mr_cls is not None and hasattr(_mr_cls, "is_unlocked"):
+                    _mr_cls.is_unlocked = lambda self, filename: True
                 _rp_cls = getattr(renpy.store, "Replay", None)
                 if _rp_cls is not None:
                     _rp_cls.get_sensitive = lambda self: True
-                renpy.exports.seen_image = lambda name: True
-                renpy.exports.seen_label = lambda label: True
+                    if not getattr(_rp_cls, "_renplay_unlock_hooked", False):
+                        _orig_rp_init = _rp_cls.__init__
+                        def _renplay_rp_init(self, *args, **kwargs):
+                            _orig_rp_init(self, *args, **kwargs)
+                            if getattr(self, "locked", None) is not False:
+                                self.locked = False
+                        _rp_cls.__init__ = _renplay_rp_init
+                        _rp_cls._renplay_unlock_hooked = True
+
+                renpy.exports.seen_image = lambda *args, **kwargs: True
+                renpy.exports.seen_label = lambda *args, **kwargs: True
+                if hasattr(renpy.exports, "seen_audio"):
+                    renpy.exports.seen_audio = lambda *args, **kwargs: True
                 if hasattr(renpy, "seen_image"):
-                    renpy.seen_image = lambda name: True
+                    renpy.seen_image = lambda *args, **kwargs: True
                 if hasattr(renpy, "seen_label"):
-                    renpy.seen_label = lambda label: True
+                    renpy.seen_label = lambda *args, **kwargs: True
+                if hasattr(renpy, "seen_audio"):
+                    renpy.seen_audio = lambda *args, **kwargs: True
+
+                gallery_count = 0
                 try:
-                    for obj in list(renpy.store.__dict__.values()):
-                        if hasattr(obj, "buttons") and hasattr(obj, "make_button"):
-                            try:
-                                obj.unlocked_advance = True
-                            except Exception:
-                                pass
-                            for _bname, btn in getattr(obj, "buttons", {}).items():
+                    _store_dicts = [renpy.store.__dict__]
+                    _py_mod = getattr(renpy, "python", None)
+                    if _py_mod is not None and isinstance(getattr(_py_mod, "store_dicts", None), dict):
+                        for _sd in _py_mod.store_dicts.values():
+                            if isinstance(_sd, dict) and _sd is not renpy.store.__dict__:
+                                _store_dicts.append(_sd)
+                    _seen_objs = set()
+                    for _sd in _store_dicts:
+                        for obj in list(_sd.values()):
+                            _oid = id(obj)
+                            if _oid in _seen_objs:
+                                continue
+                            _seen_objs.add(_oid)
+                            if hasattr(obj, "buttons") and hasattr(obj, "make_button"):
+                                gallery_count += 1
                                 try:
-                                    btn.conditions = []
-                                    for _gimg in getattr(btn, "images", []):
-                                        try:
-                                            _gimg.conditions = []
-                                        except Exception:
-                                            pass
+                                    obj.unlocked_advance = True
+                                except Exception:
+                                    pass
+                                _btns = []
+                                if isinstance(getattr(obj, "buttons", None), dict):
+                                    _btns.extend(obj.buttons.values())
+                                if isinstance(getattr(obj, "button_list", None), (list, tuple)):
+                                    _btns.extend(obj.button_list)
+                                for btn in _btns:
+                                    try:
+                                        btn.conditions = []
+                                        for _gimg in getattr(btn, "images", []):
+                                            try:
+                                                _gimg.conditions = []
+                                            except Exception:
+                                                pass
+                                    except Exception:
+                                        pass
+                            elif hasattr(obj, "playlist") and hasattr(obj, "always_unlocked"):
+                                try:
+                                    if isinstance(obj.always_unlocked, set):
+                                        for _track in getattr(obj, "playlist", []):
+                                            obj.always_unlocked.add(_track)
+                                except Exception:
+                                    pass
+                            elif _rp_cls is not None and isinstance(obj, _rp_cls):
+                                try:
+                                    obj.locked = False
                                 except Exception:
                                     pass
                 except Exception:
                     pass
+
+                flag_count = 0
+                try:
+                    _pos_pat = _renplay_re.compile(
+                        r"(?:^|_)(?:gallery|cg|replay|scene|ending|bonus|extra|album|unlock|unlocked)(?:$|_|\d)",
+                        _renplay_re.I,
+                    )
+                    _neg_pat = _renplay_re.compile(
+                        r"(?:^|_)(?:hide|hidden|disable|disabled|censor|censored|mute|skip|cheat|debug|hard|bad|fail|block|reset|auto|confirm|prompt|warning|tutorial|sfw|family)(?:$|_|\d)",
+                        _renplay_re.I,
+                    )
+                    _p_dict = getattr(p, "__dict__", {})
+                    for _pk in list(_p_dict.keys()):
+                        _pks = str(_pk)
+                        if _pks.startswith("_"):
+                            continue
+                        if _p_dict.get(_pk) is not False:
+                            continue
+                        _lower_pk = _pks.lower()
+                        if "locked" in _lower_pk and "unlocked" not in _lower_pk:
+                            continue
+                        if _neg_pat.search(_pks):
+                            continue
+                        if _pos_pat.search(_pks):
+                            try:
+                                setattr(p, _pk, True)
+                                flag_count += 1
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+
                 renpy.loadsave.save_persistent()
                 renpy.exports.restart_interaction()
                 _renplay_post_rpc_reply_obj({
                     "op": "unlock_gallery",
                     "ok": True,
                     "images": len(imgs),
-                    "blocks": len(getattr(renpy.game.script, "namemap", {})),
+                    "blocks": len(namemap),
+                    "audio": audio_count,
+                    "galleries": gallery_count,
+                    "flags": flag_count,
                 })
             except Exception as exc:
                 _renplay_post_rpc_reply_obj({"op": "unlock_gallery", "ok": False, "error": str(exc)})
@@ -693,7 +804,7 @@ init 999 python:
                     "kind": kind,
                     "value": preview,
                     "editable": editable,
-                    "frozen": (scope, ks) in _renplay_frozen_vars,
+                    "frozen": (scope, ks) in _state["frozen_vars"],
                 })
                 if len(items) >= 150:
                     break
@@ -717,7 +828,7 @@ init 999 python:
                     parsed = raw_val
                 setattr(target, name, parsed)
                 if freeze:
-                    _renplay_frozen_vars[(scope, name)] = parsed
+                    _state["frozen_vars"][(scope, name)] = parsed
                 renpy.exports.restart_interaction()
                 _renplay_post_rpc_reply_obj({"op": "set_var", "ok": True, "name": name})
             except Exception as exc:
@@ -727,12 +838,13 @@ init 999 python:
             scope = req.get("scope", "store")
             name = str(req.get("name", ""))
             key = (scope, name)
-            if key in _renplay_frozen_vars:
-                del _renplay_frozen_vars[key]
+            frozen_vars = _state["frozen_vars"]
+            if key in frozen_vars:
+                del frozen_vars[key]
                 frozen = False
             else:
                 target = _renplay_scope_object(scope)
-                _renplay_frozen_vars[key] = getattr(target, name, None)
+                frozen_vars[key] = getattr(target, name, None)
                 frozen = True
             _renplay_post_rpc_reply_obj({"op": "toggle_freeze", "scope": scope, "name": name, "frozen": frozen})
 
@@ -744,10 +856,9 @@ init 999 python:
     _renplay_mtype = _renplay_ctypes.c_int(0)
 
     def _renplay_poll_bridge():
-        global _renplay_mod_mask, _renplay_last_stats_report, _renplay_last_stats_flush, _renplay_pending_autoload, _renplay_trust_autoload
-        if _renplay_pending_autoload and bool(getattr(store, "main_menu", False)):
-            _slot = _renplay_pending_autoload
-            _renplay_pending_autoload = ""
+        if _state["pending_autoload"] and bool(getattr(store, "main_menu", False)):
+            _slot = _state["pending_autoload"]
+            _state["pending_autoload"] = ""
             _renplay_os.environ.pop("RENPY_AUTO_LOAD", None)
             _renplay_os.environ.pop("RENPY_SKIP_SPLASHSCREEN", None)
             try:
@@ -755,7 +866,6 @@ init 999 python:
             except Exception:
                 pass
             if renpy.can_load(_slot):
-                _renplay_trust_autoload = True
                 try:
                     renpy.run(FileLoad(_slot, confirm=False, slot=True))
                 except _renplay_control_exceptions:
@@ -767,25 +877,23 @@ init 999 python:
                         raise
                     except Exception:
                         pass
-                finally:
-                    _renplay_trust_autoload = False
         if _renplay_c_consume_cmd is None:
             return
 
-        if _renplay_frozen_vars:
-            for (_fscope, _fname), _fval in list(_renplay_frozen_vars.items()):
+        if _state["frozen_vars"]:
+            for (_fscope, _fname), _fval in list(_state["frozen_vars"].items()):
                 try:
                     setattr(_renplay_scope_object(_fscope), _fname, _fval)
                 except Exception:
                     pass
 
         now = _renplay_time.time()
-        if _renplay_c_report_stats is not None and now - _renplay_last_stats_report >= 2.0:
-            _renplay_last_stats_report = now
+        if _renplay_c_report_stats is not None and now - _state["last_stats_report"] >= 2.0:
+            _state["last_stats_report"] = now
             seen, total = _renplay_collect_dialogue_counts()
             _renplay_c_report_stats(seen, total)
-            if now - _renplay_last_stats_flush >= 10.0:
-                _renplay_last_stats_flush = now
+            if now - _state["last_stats_flush"] >= 10.0:
+                _state["last_stats_flush"] = now
                 _renplay_write_stats_file(seen, total)
 
         if _renplay_pg is not None and _renplay_c_consume_key is not None:
@@ -797,9 +905,9 @@ init 999 python:
                     payload = _renplay_key_buf.raw[:n].decode("utf-8", "replace")
                     if payload.startswith("T:"):
                         text = payload[2:]
-                        if _renplay_mod_mask != 0:
+                        if _state["mod_mask"] != 0:
                             for ch in text:
-                                _renplay_post_key(ord(ch.lower()), 0, ch, mod=_renplay_mod_mask)
+                                _renplay_post_key(ord(ch.lower()), 0, ch, mod=_state["mod_mask"])
                         else:
                             try:
                                 _renplay_pg.event.set_allowed(_renplay_pg.TEXTINPUT)
@@ -814,34 +922,34 @@ init 999 python:
                             _renplay_pg.K_BACKSPACE,
                             getattr(_renplay_pg, "KSCAN_BACKSPACE", 42),
                             u"\b",
-                            mod=_renplay_mod_mask,
+                            mod=_state["mod_mask"],
                         )
                     elif payload == "K:RETURN":
                         _renplay_post_key(
                             _renplay_pg.K_RETURN,
                             getattr(_renplay_pg, "KSCAN_RETURN", 40),
                             u"\r",
-                            mod=_renplay_mod_mask,
+                            mod=_state["mod_mask"],
                         )
                     elif payload == "K:ESCAPE":
                         _renplay_post_key(
                             _renplay_pg.K_ESCAPE,
                             getattr(_renplay_pg, "KSCAN_ESCAPE", 41),
                             u"\x1b",
-                            mod=_renplay_mod_mask,
+                            mod=_state["mod_mask"],
                         )
                     elif payload.startswith("M:CTRL:"):
                         _ctrl = getattr(_renplay_pg, "KMOD_LCTRL", 0x0040)
                         if payload.endswith(":1"):
-                            _renplay_mod_mask |= _ctrl
+                            _state["mod_mask"] |= _ctrl
                         else:
-                            _renplay_mod_mask &= ~_ctrl
+                            _state["mod_mask"] &= ~_ctrl
                     elif payload.startswith("M:ALT:"):
                         _alt = getattr(_renplay_pg, "KMOD_LALT", 0x0100)
                         if payload.endswith(":1"):
-                            _renplay_mod_mask |= _alt
+                            _state["mod_mask"] |= _alt
                         else:
-                            _renplay_mod_mask &= ~_alt
+                            _state["mod_mask"] &= ~_alt
             except Exception:
                 pass
 

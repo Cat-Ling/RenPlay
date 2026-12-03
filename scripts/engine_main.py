@@ -260,6 +260,8 @@ def _install_renplay_smb_loader(renpy_mod):
         return io.BytesIO(data)
 
     class _RenPlaySMBRawIO(io.RawIOBase):
+        _SMALL_BUF_SIZE = 65536
+
         def __init__(self, name, segments, total_size):
             # Keep name private so Python 2.7 to_rwops() does not pass a virtual path to SDL_RWFromFile.
             self._name = name
@@ -267,6 +269,8 @@ def _install_renplay_smb_loader(renpy_mod):
             self._total_size = total_size
             self._pos = 0
             self._closed = False
+            self._buf = b""
+            self._buf_start = 0
 
         def readable(self):
             return True
@@ -296,30 +300,21 @@ def _install_renplay_smb_loader(renpy_mod):
             self._pos = new_pos
             return self._pos
 
-        def read(self, size=-1):
-            if self._closed or self._pos >= self._total_size:
-                return b""
-            if size is None or size < 0:
-                want = self._total_size - self._pos
-            else:
-                want = min(size, self._total_size - self._pos)
-            if want <= 0:
+        def _read_raw_at(self, target_start, want):
+            if want <= 0 or target_start >= self._total_size:
                 return b""
 
             if len(self._segments) == 1:
                 rel_bytes, smb_off, body_len, prefix = self._segments[0]
                 if not prefix:
-                    read_len = min(want, max(0, body_len - self._pos))
+                    read_len = min(want, max(0, body_len - target_start))
                     if read_len <= 0:
                         return b""
-                    data = _smb_pread_exact(rel_bytes, smb_off + self._pos, read_len)
-                    self._pos += len(data)
-                    return data
+                    return _smb_pread_exact(rel_bytes, smb_off + target_start, read_len)
 
             chunks = []
             cur_voff = 0
-            target_start = self._pos
-            target_end = self._pos + want
+            target_end = target_start + want
 
             for rel_bytes, smb_off, body_len, prefix in self._segments:
                 plen = len(prefix)
@@ -339,31 +334,68 @@ def _install_renplay_smb_loader(renpy_mod):
                     ov_end = min(b_end, target_end)
                     if ov_end > ov_start:
                         read_off = smb_off + (ov_start - b_start)
-                        data = _smb_pread_exact(rel_bytes, read_off, ov_end - ov_start)
-                        chunks.append(data)
+                        chunks.append(_smb_pread_exact(rel_bytes, read_off, ov_end - ov_start))
                     cur_voff = b_end
 
                 if cur_voff >= target_end:
                     break
 
-            joined = b"".join(chunks)
-            self._pos += len(joined)
-            return joined
+            return b"".join(chunks)
+
+        def read(self, size=-1):
+            if self._closed or self._pos >= self._total_size:
+                return b""
+            if size is None or size < 0:
+                want = self._total_size - self._pos
+            else:
+                want = min(size, self._total_size - self._pos)
+            if want <= 0:
+                return b""
+
+            if want < self._SMALL_BUF_SIZE:
+                if self._buf and self._buf_start <= self._pos and (self._pos + want) <= (self._buf_start + len(self._buf)):
+                    off = self._pos - self._buf_start
+                    data = self._buf[off : off + want]
+                    self._pos += len(data)
+                    return data
+
+                fill_len = min(self._SMALL_BUF_SIZE, self._total_size - self._pos)
+                buf_data = self._read_raw_at(self._pos, fill_len)
+                self._buf_start = self._pos
+                self._buf = buf_data
+                data = buf_data[:want]
+                self._pos += len(data)
+                return data
+
+            data = self._read_raw_at(self._pos, want)
+            self._pos += len(data)
+            return data
+
+        def read1(self, size=-1):
+            return self.read(size)
 
         def readinto(self, b):
-            view = memoryview(b)
-            if hasattr(view, "cast") and getattr(view, "format", "B") != "B":
-                view = view.cast("B")
-            data = self.read(len(view))
-            n = len(data)
-            if n > 0:
-                try:
-                    view[:n] = data
-                except (TypeError, ValueError):
-                    b[:n] = data
-            return n
+            base_view = memoryview(b)
+            view = base_view
+            try:
+                if hasattr(base_view, "cast") and getattr(base_view, "format", "B") != "B":
+                    view = base_view.cast("B")
+                data = self.read(len(view))
+                n = len(data)
+                if n > 0:
+                    try:
+                        view[:n] = data
+                    except (TypeError, ValueError):
+                        b[:n] = data
+                return n
+            finally:
+                if view is not base_view and hasattr(view, "release"):
+                    view.release()
+                if hasattr(base_view, "release"):
+                    base_view.release()
 
         def close(self):
+            self._buf = b""
             self._closed = True
             super(_RenPlaySMBRawIO, self).close()
 
@@ -397,7 +429,7 @@ def _install_renplay_smb_loader(renpy_mod):
                     parts.append(_smb_pread_exact(rel_bytes, smb_off, body_len))
             return _wrap_memory_stream(b"".join(parts), canonical)
 
-        return io.BufferedReader(_RenPlaySMBRawIO(canonical, segments, total_size))
+        return _RenPlaySMBRawIO(canonical, segments, total_size)
 
     _orig_loadable_core = getattr(loader, "loadable_core", None)
     if _orig_loadable_core is not None:
@@ -412,10 +444,79 @@ def _install_renplay_smb_loader(renpy_mod):
     loader.file_open_callbacks.append(_renplay_load_from_smb)
 
 
+def _install_renplay_savetoken_hooks(renpy_mod):
+    try:
+        import renpy.savetoken as _st
+    except Exception:
+        return
+    if getattr(_st, "_renplay_savetoken_hooked", False):
+        return
+
+    def _trust_signature_keys(signatures):
+        if not signatures:
+            return
+        try:
+            get_keys = getattr(_st, "get_keys_from_signatures", None)
+            vkeys = getattr(_st, "verifying_keys", None)
+            if get_keys is None or vkeys is None:
+                return
+            added = []
+            for k in get_keys(signatures):
+                if k and k not in vkeys:
+                    vkeys.append(k)
+                    added.append(k)
+            token_dir = getattr(_st, "token_dir", None)
+            encode_line = getattr(_st, "encode_line", None)
+            if added and token_dir and encode_line is not None:
+                try:
+                    if not os.path.isdir(token_dir):
+                        os.makedirs(token_dir)
+                    keys_fn = os.path.join(token_dir, "security_keys.txt")
+                    with open(keys_fn, "a") as fp:
+                        for k in added:
+                            fp.write(encode_line("verifying-key", k))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    _orig_check_load = getattr(_st, "check_load", None)
+    _verify_data = getattr(_st, "verify_data", None)
+    if _orig_check_load is not None and _verify_data is not None:
+        def _renplay_check_load(log, signatures):
+            if _verify_data(log, signatures):
+                return True
+            if not signatures:
+                return True
+            if _verify_data(log, signatures, False):
+                _trust_signature_keys(signatures)
+                return True
+            return _orig_check_load(log, signatures)
+
+        _st.check_load = _renplay_check_load
+
+    _orig_check_persistent = getattr(_st, "check_persistent", None)
+    if _orig_check_persistent is not None and _verify_data is not None:
+        def _renplay_check_persistent(data, signatures):
+            if _orig_check_persistent(data, signatures):
+                return True
+            if not signatures:
+                return True
+            if _verify_data(data, signatures, False):
+                _trust_signature_keys(signatures)
+                return True
+            return False
+
+        _st.check_persistent = _renplay_check_persistent
+
+    _st._renplay_savetoken_hooked = True
+
+
 def predefined_searchpath(commondir):
     import renpy
 
     _install_renplay_smb_loader(renpy)
+    _install_renplay_savetoken_hooks(renpy)
 
     searchpath = [renpy.config.gamedir]
     if "RENPY_SEARCHPATH" in os.environ:

@@ -122,7 +122,7 @@ def check_script_parity() -> None:
         embedded_ov = textwrap.dedent(m_ov.group(1)).rstrip("\n")
         file_ov = (ROOT / "scripts/99renplay_overrides.rpy").read_text(encoding="utf-8").rstrip("\n")
         check(embedded_ov == file_ov, "EngineLauncher.runtimeOverridesScript matches scripts/99renplay_overrides.rpy")
-        ov_py = file_ov.split("init 999 python:\n", 1)[1]
+        ov_py = re.split(r"init 999 python(?:\s+hide)?:\n", file_ov, maxsplit=1)[1]
         ast.parse(textwrap.dedent(ov_py))
 
 
@@ -163,7 +163,7 @@ def check_keymap_specifiers() -> None:
     }
     registered_custom = set(re.findall(r'config\.keymap\.setdefault\(\s*"([^"]+)"\s*,\s*\[\s*\]\s*\)', text))
     # Also detect `for _ev_key in (...): config.keymap.setdefault(_ev_key, [])`.
-    ov_py = textwrap.dedent(text.split("init 999 python:\n", 1)[1])
+    ov_py = textwrap.dedent(re.split(r"init 999 python(?:\s+hide)?:\n", text, maxsplit=1)[1])
     for node in ast.walk(ast.parse(ov_py)):
         if isinstance(node, ast.For) and isinstance(node.iter, (ast.Tuple, ast.List)):
             body_src = "\n".join(ast.unparse(s) for s in node.body)

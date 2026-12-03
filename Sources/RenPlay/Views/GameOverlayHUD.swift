@@ -1527,7 +1527,14 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
             if ok {
                 let imgs = dict["images"] as? Int ?? 0
                 let blks = dict["blocks"] as? Int ?? 0
-                galleryStatusLabel?.text = "Unlocked \(imgs) images & \(blks) blocks"
+                let audio = dict["audio"] as? Int ?? 0
+                let flags = dict["flags"] as? Int ?? 0
+                let galleries = dict["galleries"] as? Int ?? 0
+                var parts = ["\(imgs) images", "\(blks) blocks"]
+                if audio > 0 { parts.append("\(audio) audio") }
+                if galleries > 0 { parts.append("\(galleries) galleries") }
+                if flags > 0 { parts.append("\(flags) flags") }
+                galleryStatusLabel?.text = "Unlocked " + parts.joined(separator: ", ")
                 galleryStatusLabel?.textColor = .systemGreen
             } else {
                 galleryStatusLabel?.text = (dict["error"] as? String) ?? "Failed to unlock"

@@ -512,6 +512,9 @@ public struct SaveSlot: Identifiable, Sendable, Hashable {
     public var renpySlotName: String? {
         let lower = filename.lowercased()
         guard kind != .persistent, !lower.hasPrefix("_reload-") else { return nil }
+        if lower.hasSuffix("-lt1.save") {
+            return String(filename.dropLast(9))
+        }
         if lower.hasSuffix(".save") {
             return String(filename.dropLast(5))
         }

@@ -810,13 +810,19 @@ struct SMBStreamingTests {
     func slotNameAndQuickBarDefaults() throws {
         let now = Date()
         let manual = SaveSlot(filename: "1-1.save", kind: .manual, slotLabel: "Page 1 • 1", modifiedAt: now, fileSize: 100)
+        let manualLT1 = SaveSlot(filename: "1-1-LT1.save", kind: .manual, slotLabel: "1-1", modifiedAt: now, fileSize: 100)
         let auto = SaveSlot(filename: "auto-2.save", kind: .auto, slotLabel: "Auto 2", modifiedAt: now, fileSize: 100)
+        let autoLT1 = SaveSlot(filename: "auto-2-LT1.save", kind: .auto, slotLabel: "Auto 2", modifiedAt: now, fileSize: 100)
         let quick = SaveSlot(filename: "quick-1.save", kind: .quick, slotLabel: "Quick 1", modifiedAt: now, fileSize: 100)
+        let quickLT1 = SaveSlot(filename: "quick-1-LT1.save", kind: .quick, slotLabel: "Quick 1", modifiedAt: now, fileSize: 100)
         let persist = SaveSlot(filename: "persistent", kind: .persistent, slotLabel: "Persistent", modifiedAt: now, fileSize: 100)
 
         #expect(manual.renpySlotName == "1-1")
+        #expect(manualLT1.renpySlotName == "1-1")
         #expect(auto.renpySlotName == "auto-2")
+        #expect(autoLT1.renpySlotName == "auto-2")
         #expect(quick.renpySlotName == "quick-1")
+        #expect(quickLT1.renpySlotName == "quick-1")
         #expect(persist.renpySlotName == nil)
 
         var settings = AppSettings()
@@ -868,7 +874,15 @@ struct SMBStreamingTests {
 
         try Data("reload".utf8).write(to: saveDir.appendingPathComponent("_reload-1.save"))
         try Data("reload".utf8).write(to: saveDir.appendingPathComponent("_reload-2.save"))
+        try Data("reload".utf8).write(to: saveDir.appendingPathComponent("_reload-1-LT1.save"))
         try Data("persist".utf8).write(to: saveDir.appendingPathComponent("persistent"))
+
+        let lt1Manual = saveDir.appendingPathComponent("1-2-LT1.save")
+        try ArchiveExtractor.createZip(fromFiles: [("extra_info", Data("Act 1".utf8))], to: lt1Manual)
+        let lt1Quick = saveDir.appendingPathComponent("quick-1-LT1.save")
+        try ArchiveExtractor.createZip(fromFiles: [("extra_info", Data("Quick".utf8))], to: lt1Quick)
+        let lt1Auto = saveDir.appendingPathComponent("auto-2-LT1.save")
+        try ArchiveExtractor.createZip(fromFiles: [("extra_info", Data("Auto".utf8))], to: lt1Auto)
 
         let srcUpper = importSrc.appendingPathComponent("2-3.SAVE")
         try ArchiveExtractor.createZip(
@@ -882,8 +896,14 @@ struct SMBStreamingTests {
         #expect(FileManager.default.fileExists(atPath: saveDir.appendingPathComponent("2-3.save").path))
 
         let slots = sm.listSaves(in: saveDir)
-        #expect(slots.map(\.filename).sorted() == ["2-3.save", "persistent"])
+        #expect(slots.map(\.filename).sorted() == ["1-2-LT1.save", "2-3.save", "auto-2-LT1.save", "persistent", "quick-1-LT1.save"])
         #expect(slots.first(where: { $0.filename == "2-3.save" })?.renpySlotName == "2-3")
+        #expect(slots.first(where: { $0.filename == "1-2-LT1.save" })?.renpySlotName == "1-2")
+        #expect(slots.first(where: { $0.filename == "1-2-LT1.save" })?.slotLabel == "1-2")
+        #expect(slots.first(where: { $0.filename == "quick-1-LT1.save" })?.renpySlotName == "quick-1")
+        #expect(slots.first(where: { $0.filename == "quick-1-LT1.save" })?.slotLabel == "Quick 1")
+        #expect(slots.first(where: { $0.filename == "auto-2-LT1.save" })?.renpySlotName == "auto-2")
+        #expect(slots.first(where: { $0.filename == "auto-2-LT1.save" })?.slotLabel == "Auto 2")
 
         let reloadSlot = SaveSlot(
             filename: "_reload-1.save",
@@ -893,6 +913,14 @@ struct SMBStreamingTests {
             fileSize: 64
         )
         #expect(reloadSlot.renpySlotName == nil)
+        let reloadLT1Slot = SaveSlot(
+            filename: "_reload-1-LT1.save",
+            kind: .manual,
+            slotLabel: "_reload-1",
+            modifiedAt: Date(),
+            fileSize: 64
+        )
+        #expect(reloadLT1Slot.renpySlotName == nil)
     }
 
     @Test("DiagnosticScrubber redacts container UUIDs, user home folders, and SMB details")
