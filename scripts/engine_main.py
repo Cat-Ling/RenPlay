@@ -261,7 +261,8 @@ def _install_renplay_smb_loader(renpy_mod):
 
     class _RenPlaySMBRawIO(io.RawIOBase):
         def __init__(self, name, segments, total_size):
-            self.name = name
+            # Keep name private so Python 2.7 to_rwops() does not pass a virtual path to SDL_RWFromFile.
+            self._name = name
             self._segments = segments
             self._total_size = total_size
             self._pos = 0
@@ -290,6 +291,8 @@ def _install_renplay_smb_loader(renpy_mod):
                 raise ValueError("Invalid whence")
             if new_pos < 0:
                 new_pos = 0
+            elif new_pos > self._total_size:
+                new_pos = self._total_size
             self._pos = new_pos
             return self._pos
 
@@ -302,6 +305,16 @@ def _install_renplay_smb_loader(renpy_mod):
                 want = min(size, self._total_size - self._pos)
             if want <= 0:
                 return b""
+
+            if len(self._segments) == 1:
+                rel_bytes, smb_off, body_len, prefix = self._segments[0]
+                if not prefix:
+                    read_len = min(want, max(0, body_len - self._pos))
+                    if read_len <= 0:
+                        return b""
+                    data = _smb_pread_exact(rel_bytes, smb_off + self._pos, read_len)
+                    self._pos += len(data)
+                    return data
 
             chunks = []
             cur_voff = 0
@@ -338,11 +351,16 @@ def _install_renplay_smb_loader(renpy_mod):
             return joined
 
         def readinto(self, b):
-            data = self.read(len(b))
+            view = memoryview(b)
+            if hasattr(view, "cast") and getattr(view, "format", "B") != "B":
+                view = view.cast("B")
+            data = self.read(len(view))
             n = len(data)
             if n > 0:
-                view = memoryview(b)
-                view[:n] = data
+                try:
+                    view[:n] = data
+                except (TypeError, ValueError):
+                    b[:n] = data
             return n
 
         def close(self):

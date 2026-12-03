@@ -24,8 +24,8 @@
 #include <time.h>
 
 #define CSMB_FH_CACHE_SLOTS 8
-#define CSMB_BLOCK_SIZE (256u * 1024u)
-#define CSMB_BLOCK_CACHE_SLOTS 128u
+#define CSMB_BLOCK_SIZE (512u * 1024u)
+#define CSMB_BLOCK_CACHE_SLOTS 64u
 #define CSMB_SMALL_CACHE_THRESHOLD (1024u * 1024u)
 #define CSMB_TIMEOUT_SEC 15
 
@@ -546,9 +546,6 @@ static ssize_t csmb_pread_loop(
             break;
         }
         total += (size_t)got;
-        if ((uint32_t)got < want) {
-            break;
-        }
     }
     return (ssize_t)total;
 }
@@ -835,9 +832,11 @@ static struct smb2fh *csmb_mount_acquire_fh_locked(const char *share_rel_path, i
 
     struct smb2fh *fh = smb2_open(g_mount.smb2, share_rel_path, O_RDONLY);
     if (!fh) {
-        int nterr = smb2_get_nterror(g_mount.smb2);
-        // Reconnect once in case the NAS closed the idle TCP session between dialogues.
-        if (nterr == 0) {
+        uint32_t nterr = (uint32_t)smb2_get_nterror(g_mount.smb2);
+        // Reconnect once unless the server returned a definitive file or permission error.
+        int definitive_err = (nterr == 0xC0000034u || nterr == 0xC000003Au ||
+                              nterr == 0xC0000022u || nterr == 0xC00000BAu);
+        if (!definitive_err) {
             if (csmb_mount_reconnect_locked(NULL, 0) == 0) {
                 fh = smb2_open(g_mount.smb2, share_rel_path, O_RDONLY);
             }
