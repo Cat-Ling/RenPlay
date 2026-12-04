@@ -155,10 +155,12 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
     private weak var varScopeButton: UIButton?
     private weak var varSearchField: UITextField?
     private weak var logTextView: UITextView?
+    private weak var quickRewindButton: UIButton?
 
     private var buttonOrigin = CGPoint(x: 16, y: 20)
     private var panStartOrigin = CGPoint.zero
     nonisolated(unsafe) private var pollTimer: Timer?
+    nonisolated(unsafe) private var rewindRepeatTimer: Timer?
     nonisolated(unsafe) private var displayLink: CADisplayLink?
     private var fpsFrameCount = 0
     private var fpsLastStamp: CFTimeInterval = 0
@@ -245,6 +247,7 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        stopContinuousRewind()
         pollTimer?.invalidate()
         pollTimer = nil
         displayLink?.invalidate()
@@ -252,6 +255,7 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
     }
 
     deinit {
+        rewindRepeatTimer?.invalidate()
         pollTimer?.invalidate()
         displayLink?.invalidate()
     }
@@ -413,6 +417,16 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
             b.widthAnchor.constraint(equalToConstant: 36).isActive = true
             b.heightAnchor.constraint(equalToConstant: 34).isActive = true
             b.addAction(UIAction { _ in renplay_request_command(cmd) }, for: .touchUpInside)
+            if cmd == Int32(RENPLAY_CMD_ROLLBACK) {
+                quickRewindButton = b
+                let rewindLongPress = UILongPressGestureRecognizer(
+                    target: self,
+                    action: #selector(handleQuickRewindLongPress(_:))
+                )
+                rewindLongPress.minimumPressDuration = 0.28
+                rewindLongPress.cancelsTouchesInView = true
+                b.addGestureRecognizer(rewindLongPress)
+            }
             stack.addArrangedSubview(b)
         }
         quickBarView.addSubview(stack)
@@ -718,6 +732,9 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
         toggleButton.isHidden = !showFloatingButton && !isHUDExpanded && !modalOpen
         expandedBackdrop.isHidden = !isHUDExpanded && !modalOpen
         quickBarView.isHidden = isHUDExpanded || modalOpen || !showQuickBar || !showFloatingButton
+        if quickBarView.isHidden {
+            stopContinuousRewind()
+        }
         toolGridContainer.isHidden = !isHUDExpanded || modalOpen
         volumePill.isHidden = !isHUDExpanded || modalOpen
         mouseToggleButton.isHidden = !(isHUDExpanded || isMouseEnabled) || modalOpen
@@ -1447,6 +1464,40 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
         persistOverlaySettings()
         updateVisibility()
         layoutAllFrames()
+    }
+
+    @objc private func handleQuickRewindLongPress(_ recognizer: UILongPressGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            startContinuousRewind()
+        case .ended, .cancelled, .failed:
+            stopContinuousRewind()
+        default:
+            break
+        }
+    }
+
+    private func startContinuousRewind() {
+        stopContinuousRewind()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        quickRewindButton?.tintColor = .systemBlue
+        renplay_request_command(Int32(RENPLAY_CMD_ROLLBACK))
+        weak let weakSelf = self
+        let timer = Timer(timeInterval: 0.09, repeats: true) { t in
+            guard weakSelf != nil else {
+                t.invalidate()
+                return
+            }
+            renplay_request_command(Int32(RENPLAY_CMD_ROLLBACK))
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        rewindRepeatTimer = timer
+    }
+
+    private func stopContinuousRewind() {
+        rewindRepeatTimer?.invalidate()
+        rewindRepeatTimer = nil
+        quickRewindButton?.tintColor = .white
     }
 
     @objc private func handleMousePan(_ recognizer: UIPanGestureRecognizer) {
