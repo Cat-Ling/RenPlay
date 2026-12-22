@@ -44,6 +44,7 @@ static char g_log_file_path[2048] = {0};
 static char g_loaded_framework[2048] = {0};
 static __weak UIWindowScene *g_target_window_scene = nil;
 static atomic_int g_quit_in_progress = 0;
+static atomic_int g_engine_ready = 0;
 
 #define RENPLAY_CMD_RING_CAP 16
 static pthread_mutex_t g_cmd_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1228,6 +1229,7 @@ static const void * volatile g_renplay_symbol_anchors[] = {
     (const void *)&renplay_bridge_get_screenshot_mode,
     (const void *)&renplay_bridge_on_screenshot_saved,
     (const void *)&renplay_bridge_should_suppress_touch_mouse,
+    (const void *)&renplay_bridge_notify_engine_ready,
 };
 
 void renplay_install_sdl_scene_bridge(void) {
@@ -1321,6 +1323,7 @@ int renplay_launch_engine(
 ) {
     renplay_install_sdl_scene_bridge();
     renplay_redirect_stdio(logDir);
+    atomic_store(&g_engine_ready, 0);
 
     if (frameworkPath == NULL || engineBaseDir == NULL || gameDir == NULL) {
         if (errorBuf && errorBufSize > 0) {
@@ -1669,6 +1672,15 @@ int renplay_consume_hud_toggle_request(void) {
     return atomic_exchange(&g_pending_hud_toggle, 0);
 }
 
+int renplay_is_engine_ready(void) {
+    return atomic_load(&g_engine_ready);
+}
+
+__attribute__((visibility("default"), used))
+void renplay_bridge_notify_engine_ready(void) {
+    atomic_store(&g_engine_ready, 1);
+}
+
 __attribute__((visibility("default"), used))
 int renplay_bridge_should_suppress_touch_mouse(void) {
     if (atomic_load(&g_safe_mode_active) != 0 || atomic_load(&g_gestures_enabled) == 0) {
@@ -1796,6 +1808,16 @@ void renplay_get_dialogue_stats(int *seenOut, int *totalOut) {
 
 void renplay_send_virtual_mouse(float normX, float normY, int button, int eventType) {
     pthread_mutex_lock(&g_mouse_lock);
+    // Coalesce consecutive move events so Python never drains a backlog of stale cursor positions.
+    if (eventType == 0 && g_mouse_head != g_mouse_tail) {
+        int lastIdx = (g_mouse_tail - 1 + RENPLAY_MOUSE_RING_CAP) % RENPLAY_MOUSE_RING_CAP;
+        if (g_mouse_ring[lastIdx].eventType == 0) {
+            g_mouse_ring[lastIdx].normX = normX;
+            g_mouse_ring[lastIdx].normY = normY;
+            pthread_mutex_unlock(&g_mouse_lock);
+            return;
+        }
+    }
     int nextTail = (g_mouse_tail + 1) % RENPLAY_MOUSE_RING_CAP;
     if (nextTail == g_mouse_head) {
         g_mouse_head = (g_mouse_head + 1) % RENPLAY_MOUSE_RING_CAP;
@@ -2021,6 +2043,7 @@ int renplay_should_show_keyboard_pill(void) { return 0; }
 void renplay_show_keyboard_from_ui(void) {}
 const char *renplay_get_log_file_path(void) { return NULL; }
 int renplay_has_sdl_window(void) { return 0; }
+int renplay_is_engine_ready(void) { return 0; }
 void renplay_set_preferred_orientation(int mode) { (void)mode; }
 int renplay_get_preferred_orientation(void) { return 0; }
 void renplay_get_dialogue_stats(int *seenOut, int *totalOut) {
@@ -2077,6 +2100,7 @@ void renplay_configure_gestures(
 }
 int renplay_consume_hud_toggle_request(void) { return 0; }
 int renplay_bridge_should_suppress_touch_mouse(void) { return 0; }
+void renplay_bridge_notify_engine_ready(void) {}
 
 #endif
 

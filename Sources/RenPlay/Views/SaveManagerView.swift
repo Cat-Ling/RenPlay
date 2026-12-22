@@ -259,6 +259,10 @@ struct GlobalSavesView: View {
                     Text("Saved to Exports/\(url.lastPathComponent)")
                 }
             }
+            .refreshable {
+                reloadAll()
+                try? await Task.sleep(for: .milliseconds(280))
+            }
             .onAppear { reloadAll() }
             .onChange(of: appState.games) { reloadAll() }
         }
@@ -276,11 +280,17 @@ struct GlobalSavesView: View {
                         }
                         .contextMenu {
                             Button("Create Backup", systemImage: "archivebox") {
-                                _ = try? appState.saveManager.createBackup(
-                                    of: appState.libraryStore.saveDirectory(for: row.game),
-                                    to: appState.libraryStore.backupDirectory(for: row.game),
-                                    maxBackups: appState.appSettings.autoBackupCount
-                                )
+                                do {
+                                    _ = try appState.saveManager.createBackup(
+                                        of: appState.libraryStore.saveDirectory(for: row.game),
+                                        to: appState.libraryStore.backupDirectory(for: row.game),
+                                        maxBackups: appState.appSettings.autoBackupCount,
+                                        maxTotalBytes: SaveManager.defaultMaxBackupBytesPerGame,
+                                        skipIfUnchanged: false
+                                    )
+                                } catch {
+                                    appState.showError(error.localizedDescription, title: "Backup Failed")
+                                }
                                 reloadAll()
                             }
                             Button("Change Save Folder...", systemImage: "folder") {
@@ -325,7 +335,7 @@ struct GlobalSavesView: View {
                         }
                     }
                 } header: {
-                    Text("Kept from Removed Games")
+                    Text("Kept Saves")
                 } footer: {
                     Text("Saves kept after removing a game. Re-adding the game reconnects them automatically, or open one to link it to a game manually.")
                 }
@@ -413,27 +423,22 @@ struct GlobalSavesView: View {
 
     @ViewBuilder
     private func coverThumb(for game: GameEntry) -> some View {
-        let rel = game.customCoverPath ?? game.coverRelativePath
-        let url = rel.map { appState.libraryStore.gameDirectory(for: game).appendingPathComponent($0) }
-        if let url, let uiImage = UIImage(contentsOfFile: url.path) {
-            Color.clear
-                .frame(width: 46, height: 46)
-                .overlay {
-                    Image(uiImage: uiImage)
-                        .resizable()
-                        .scaledToFill()
-                }
-                .clipped()
-                .clipShape(.rect(cornerRadius: 8))
-        } else {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color(category: game.category).opacity(0.2))
-                .frame(width: 46, height: 46)
-                .overlay {
-                    Image(systemName: "externaldrive.fill")
-                        .foregroundStyle(Color(category: game.category))
-                }
-        }
+        let dir = appState.libraryStore.gameDirectory(for: game)
+        let urls = [game.customCoverPath, game.coverRelativePath]
+            .compactMap { $0 }
+            .map { dir.appendingPathComponent($0) }
+        Color.clear
+            .frame(width: 46, height: 46)
+            .overlay {
+                GameArtworkView(
+                    title: game.displayName,
+                    accentHexColor: appState.category(for: game)?.hexColor,
+                    candidateURLs: urls,
+                    fitPadding: 4
+                )
+            }
+            .clipped()
+            .clipShape(.rect(cornerRadius: 8))
     }
 
     private func rowSubtitle(slots: Int, backups: Int, bytes: Int64, date: Date) -> String {
@@ -500,7 +505,6 @@ struct GameSaveManagerView: View {
     @State private var inspectedSlot: SaveSlot?
     @State private var pendingLaunchSlot: String?
     @State private var savePickerMode: SideloadPickerMode?
-    @State private var exportedZipURL: URL?
     @State private var showLinkSheet = false
     @State private var showBackupsSheet = false
     @State private var confirmDeleteSelected = false
@@ -614,10 +618,8 @@ struct GameSaveManagerView: View {
                         Button("Export ZIP to App Folder", systemImage: "folder.badge.plus") {
                             exportToFolder()
                         }
-                    }
-                    if let exportedZipURL {
                         Button("Share All Saves (.zip)", systemImage: "square.and.arrow.up") {
-                            SharePresenter.present(urls: [exportedZipURL], delay: 0.2)
+                            shareAllSavesZip()
                         }
                     }
                     if gameID != nil {
@@ -669,7 +671,12 @@ struct GameSaveManagerView: View {
                 onBackupNow: { createBackupNow() },
                 onRestore: { backup in
                     do {
-                        let count = try appState.saveManager.importSaves(from: backup.url, into: saveDir, backupDir: backupDir)
+                        let count = try appState.saveManager.importSaves(
+                            from: backup.url,
+                            into: saveDir,
+                            backupDir: backupDir,
+                            maxBackups: max(1, appState.appSettings.autoBackupCount)
+                        )
                         statusBanner = "Restored \(count) save files. Previous saves backed up."
                         showBackupsSheet = false
                         reload()
@@ -689,14 +696,25 @@ struct GameSaveManagerView: View {
                 onPick: { items in
                     savePickerMode = nil
                     var total = 0
+                    var importErrors: [String] = []
                     for item in items {
                         defer {
                             item.stopSecurityScope?()
                             if item.deleteAfterImport { try? FileManager.default.removeItem(at: item.url) }
                         }
-                        if let added = try? appState.saveManager.importSaves(from: item.url, into: saveDir, backupDir: backupDir) {
-                            total += added
+                        do {
+                            total += try appState.saveManager.importSaves(
+                                from: item.url,
+                                into: saveDir,
+                                backupDir: backupDir,
+                                maxBackups: max(1, appState.appSettings.autoBackupCount)
+                            )
+                        } catch {
+                            importErrors.append("\(item.url.lastPathComponent): \(error.localizedDescription)")
                         }
+                    }
+                    if !importErrors.isEmpty {
+                        appState.showError(importErrors.joined(separator: "\n"), title: "Import Failed")
                     }
                     statusBanner = total > 0 ? "Imported \(total) save file(s)." : "No .save or persistent files found."
                     reload()
@@ -717,7 +735,11 @@ struct GameSaveManagerView: View {
             presenting: slotPendingDelete
         ) { slot in
             Button("Delete \(slot.slotLabel)", role: .destructive) {
-                try? FileManager.default.removeItem(at: saveDir.appendingPathComponent(slot.filename))
+                do {
+                    try FileManager.default.removeItem(at: saveDir.appendingPathComponent(slot.filename))
+                } catch {
+                    appState.showError(error.localizedDescription, title: "Delete Failed")
+                }
                 slotPendingDelete = nil
                 reload()
             }
@@ -729,8 +751,16 @@ struct GameSaveManagerView: View {
             titleVisibility: .visible
         ) {
             Button("Delete Selected", role: .destructive) {
+                var errors: [String] = []
                 for name in selectedFilenames {
-                    try? FileManager.default.removeItem(at: saveDir.appendingPathComponent(name))
+                    do {
+                        try FileManager.default.removeItem(at: saveDir.appendingPathComponent(name))
+                    } catch {
+                        errors.append("\(name): \(error.localizedDescription)")
+                    }
+                }
+                if !errors.isEmpty {
+                    appState.showError(errors.joined(separator: "\n"), title: "Delete Failed")
                 }
                 selectedFilenames.removeAll()
                 isSelecting = false
@@ -748,7 +778,7 @@ struct GameSaveManagerView: View {
                 .font(.title3)
                 .foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Kept Saves (Unlinked)")
+                Text("Unlinked Kept Saves")
                     .font(.subheadline.weight(.semibold))
                 Text("Attach this folder to any game in your library.")
                     .font(.caption)
@@ -841,7 +871,7 @@ struct GameSaveManagerView: View {
                 Color.clear
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)
                     .overlay {
-                        if let data = slot.screenshotData, let img = UIImage(data: data) {
+                        if let data = slot.screenshotData, let img = ArtworkLoader.decodeValidImage(data: data) {
                             Image(uiImage: img)
                                 .resizable()
                                 .scaledToFill()
@@ -983,7 +1013,9 @@ struct GameSaveManagerView: View {
             if let created = try appState.saveManager.createBackup(
                 of: saveDir,
                 to: backupDir,
-                maxBackups: appState.appSettings.autoBackupCount
+                maxBackups: appState.appSettings.autoBackupCount,
+                maxTotalBytes: SaveManager.defaultMaxBackupBytesPerGame,
+                skipIfUnchanged: false
             ) {
                 statusBanner = "Backed up to \(created.lastPathComponent)."
                 reload()
@@ -1006,16 +1038,23 @@ struct GameSaveManagerView: View {
         }
     }
 
+    private func shareAllSavesZip() {
+        let stageDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("renplay-save-export-\(UUID().uuidString)", isDirectory: true)
+        let zipURL = stageDir.appendingPathComponent("\(activeFolderID)-saves.zip")
+        do {
+            try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+            try appState.saveManager.exportSavesZip(from: saveDir, to: zipURL)
+            SharePresenter.present(urls: [zipURL], retainFolder: stageDir, delay: 0.2)
+        } catch {
+            try? FileManager.default.removeItem(at: stageDir)
+            appState.showError(error.localizedDescription, title: "Export Failed")
+        }
+    }
+
     private func reload() {
         slots = appState.saveManager.listSaves(in: saveDir)
         backups = appState.saveManager.listBackups(in: backupDir)
-        let tempExport = FileManager.default.temporaryDirectory.appendingPathComponent("\(activeFolderID)-saves.zip")
-        if !slots.isEmpty {
-            try? appState.saveManager.exportSavesZip(from: saveDir, to: tempExport)
-            exportedZipURL = tempExport
-        } else {
-            exportedZipURL = nil
-        }
     }
 }
 
@@ -1029,7 +1068,7 @@ private struct SaveSlotDetailSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                if let data = slot.screenshotData, let img = UIImage(data: data) {
+                if let data = slot.screenshotData, let img = ArtworkLoader.decodeValidImage(data: data) {
                     Section {
                         Image(uiImage: img)
                             .resizable()
@@ -1111,13 +1150,24 @@ private struct BackupsSheet: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
+                            Button("Share", systemImage: "square.and.arrow.up") {
+                                SharePresenter.present(urls: [backup.url], delay: 0.1)
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
                             Button("Restore") {
                                 pendingRestore = backup
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
-                        .swipeActions {
+                        .swipeActions(edge: .leading) {
+                            Button("Share", systemImage: "square.and.arrow.up") {
+                                SharePresenter.present(urls: [backup.url], delay: 0.1)
+                            }
+                            .tint(.blue)
+                        }
+                        .swipeActions(edge: .trailing) {
                             Button("Delete", role: .destructive) {
                                 onDelete(backup)
                             }

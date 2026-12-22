@@ -51,6 +51,44 @@ enum SharePresenter {
     }
 }
 
+enum AppVersionInfo {
+    static var displayVersion: String {
+        if let custom = (Bundle.main.infoDictionary?["RenPlayDisplayVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !custom.isEmpty {
+            return custom
+        }
+        return Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+    }
+
+    static var buildNumber: String? {
+        guard let raw = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    static var shortLabel: String {
+        let ver = displayVersion
+        if ver.hasPrefix("v") || ver.hasPrefix("V") {
+            return ver
+        }
+        return "v\(ver)"
+    }
+
+    static var detailedLabel: String {
+        guard let build = buildNumber, build != "1" else {
+            return shortLabel
+        }
+        if displayVersion.contains("nightly") {
+            return "\(shortLabel) (#\(build))"
+        }
+        return "\(shortLabel) (build \(build))"
+    }
+}
+
 enum AIHelp {
     static let fileName = "Give-to-AI-with-logs.txt"
 
@@ -162,7 +200,7 @@ enum AIHelp {
         var lines = [
             "# RenPlay Diagnostics Summary (privacy-scrubbed)",
             "# Bundle ID: \(Bundle.main.bundleIdentifier ?? "RenPlay")",
-            "# App Version: \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown")",
+            "# App Version: \(AppVersionInfo.detailedLabel)",
             "# Bundled Engines: \(appState.engines.map { "\($0.version) (\($0.sdlVersion)/Py\($0.pythonVersion))" }.joined(separator: ", "))",
             "# Logs Included: \(includedLogs.isEmpty ? "none recorded yet" : includedLogs.joined(separator: ", "))",
             "",
@@ -178,7 +216,7 @@ enum AIHelp {
             lines.append("Game Version: \(game.gameVersion ?? "unknown")")
             lines.append("Detected Ren'Py Version: \(game.detectedEngineVersion ?? "unknown")")
             lines.append("Resolved Engine: \(resolved.map { "\($0.version) (\($0.sdlVersion), Python \($0.pythonVersion))" } ?? "none")")
-            lines.append("Storage Mode: \(game.remoteSource != nil ? "network-share" : "local")")
+            lines.append("Storage Mode: \(game.remoteSource != nil ? "smb" : "local")")
             lines.append("Save Slots: \(saveCount)")
             lines.append("Safe Mode: \(game.settings.safeMode)")
             lines.append("Touch Gestures Active: \(!game.settings.safeMode && appState.appSettings.gestures.isEnabled)")

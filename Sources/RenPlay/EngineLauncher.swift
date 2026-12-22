@@ -12,6 +12,9 @@ import UIKit
 public enum LaunchError: Error, LocalizedError, Sendable {
     case missingEngineArchive(String)
     case missingFramework(String)
+    case missingGameFolder(String)
+    case invalidGameFolder(String)
+    case smbUnavailable(message: String, needsResync: Bool)
     case engineFailure(String)
 
     public var errorDescription: String? {
@@ -20,6 +23,12 @@ public enum LaunchError: Error, LocalizedError, Sendable {
             return "Bundled engine archive missing: \(name)"
         case .missingFramework(let name):
             return "Bundled engine framework missing: \(name)"
+        case .missingGameFolder(let title):
+            return "Game folder for '\(title)' could not be found on disk. The listing has been kept in your library."
+        case .invalidGameFolder(let title):
+            return "Game folder for '\(title)' does not contain playable Ren'Py files (game/, .rpy, .rpyc, or .rpa)."
+        case .smbUnavailable(let message, _):
+            return message
         case .engineFailure(let detail):
             return detail
         }
@@ -31,7 +40,9 @@ public final class EngineLauncher {
     private let libraryStore: LibraryStore
     private let saveManager: SaveManager
     private var overlayWindow: GameOverlayWindow?
+    private var launchSplashWindow: GameLaunchSplashWindow?
     private var overlayPollTimer: Timer?
+    private var sdlAppearedAt: CFTimeInterval?
 
     public init(libraryStore: LibraryStore, saveManager: SaveManager) {
         self.libraryStore = libraryStore
@@ -71,68 +82,66 @@ public final class EngineLauncher {
         appSettings: AppSettings,
         autoloadSlot: String? = nil,
         statusUpdate: @escaping @Sendable (String) -> Void,
+        onWillStartEngine: @MainActor @escaping () -> Void = {},
         onFailure: @MainActor @escaping (String) -> Void
     ) async throws {
         let fm = FileManager.default
-        let engineRoot = cachedEnginesDirectory.appendingPathComponent(engine.version, isDirectory: true)
-        let cacheStamp = engine.engineSha256 ?? engine.releaseTag
-        let markerURL = engineRoot.appendingPathComponent(".ready_\(cacheStamp)")
-
-        if !fm.fileExists(atPath: markerURL.path) {
-            let zipName = engine.engineArchive.replacingOccurrences(of: ".zip", with: "")
-            guard let zipURL = Bundle.main.url(forResource: zipName, withExtension: "zip", subdirectory: "Engines") else {
-                throw LaunchError.missingEngineArchive(engine.engineArchive)
-            }
-            statusUpdate("Unpacking Ren'Py \(engine.version) runtime...")
-            try await Task.detached(priority: .userInitiated) {
-                let localFM = FileManager.default
-                try? localFM.removeItem(at: engineRoot)
-                try ArchiveExtractor.extractZip(at: zipURL, to: engineRoot)
-                try Data("ok".utf8).write(to: markerURL, options: .atomic)
-            }.value
-        }
-
-        try Self.syncRuntimeOverrides(into: engineRoot)
-
-        let fwSubpath = "Frameworks/\(engine.frameworkName).framework/\(engine.frameworkName)"
-        let fwURL = Bundle.main.bundleURL.appendingPathComponent(fwSubpath)
-        guard fm.fileExists(atPath: fwURL.path) else {
-            throw LaunchError.missingFramework("\(engine.frameworkName).framework")
-        }
-
         let gameDir = libraryStore.gameDirectory(for: game)
-        let saveDir = libraryStore.saveDirectory(for: game)
-        let backupDir = libraryStore.backupDirectory(for: game)
-        let logDir = libraryStore.logDirectory(for: game)
-        let multipersistentDir = libraryStore.multipersistentDir
-        let documentsDir = libraryStore.rootDir.deletingLastPathComponent()
-        let screenshotDir = libraryStore.screenshotDirectory(for: game, documentsDir: documentsDir)
-        let screenshotMode = appSettings.screenshotDestination.bridgeMode
-        try fm.createDirectory(at: saveDir, withIntermediateDirectories: true)
-        if let saveItems = try? fm.contentsOfDirectory(at: saveDir, includingPropertiesForKeys: nil) {
-            for item in saveItems {
-                let lower = item.lastPathComponent.lowercased()
-                if lower.hasPrefix("_reload-") && lower.hasSuffix(".save") {
-                    try? fm.removeItem(at: item)
-                }
+
+        // Pre-flight checks run before unpacking, touching UIKit windows, or calling dlopen.
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: gameDir.path, isDirectory: &isDir), isDir.boolValue else {
+            if game.remoteSource != nil {
+                throw LaunchError.smbUnavailable(
+                    message: "Local SMB script index for '\(game.displayName)' is missing. Tap Sync Scripts to rebuild it. Your game listing has been kept.",
+                    needsResync: true
+                )
+            }
+            throw LaunchError.missingGameFolder(game.displayName)
+        }
+
+        if game.remoteSource == nil, !Self.localFolderHasRenPyContent(at: gameDir) {
+            throw LaunchError.invalidGameFolder(game.displayName)
+        }
+        if game.remoteSource == nil {
+            Self.healDemoFontsIfNeeded(in: gameDir)
+        }
+
+        var smbMounted = false
+        defer {
+            if smbMounted {
+                renplay_clear_smb_mount()
             }
         }
-        try fm.createDirectory(at: logDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: multipersistentDir, withIntermediateDirectories: true)
-        if appSettings.screenshotDestination != .photos {
-            try? fm.createDirectory(at: screenshotDir, withIntermediateDirectories: true)
-        }
-
-        if appSettings.autoBackupCount > 0 {
-            statusUpdate("Backing up saves...")
-            _ = try? saveManager.createBackup(of: saveDir, to: backupDir, maxBackups: appSettings.autoBackupCount)
-        }
-
-        statusUpdate("Starting \(game.displayName)...")
 
         if let remote = game.remoteSource {
-            statusUpdate("Connecting to \(remote.host)/\(remote.share)...")
+            statusUpdate("Checking SMB share \(remote.host)/\(remote.share)...")
             let password = libraryStore.smbPassword(for: remote)
+            let verifyError: LaunchError? = await Task.detached(priority: .userInitiated) {
+                do {
+                    try SMBClient.verifyRemoteGameAccessible(
+                        source: remote,
+                        password: password,
+                        localGameDir: gameDir
+                    )
+                    return nil
+                } catch let smbErr as SMBError {
+                    return LaunchError.smbUnavailable(
+                        message: smbErr.localizedDescription,
+                        needsResync: smbErr.suggestedRecovery == .syncScripts
+                    )
+                } catch {
+                    return LaunchError.smbUnavailable(
+                        message: "Unable to verify SMB share: \(error.localizedDescription)",
+                        needsResync: false
+                    )
+                }
+            }.value
+            if let verifyError {
+                throw verifyError
+            }
+
+            statusUpdate("Connecting to \(remote.host)/\(remote.share)...")
             let connectError: String? = await Task.detached(priority: .userInitiated) {
                 var errBuf = [CChar](repeating: 0, count: 512)
                 let rc: Int32 = remote.host.withCString { cHost in
@@ -167,11 +176,77 @@ public final class EngineLauncher {
                 return nil
             }.value
             if let connectError {
-                throw LaunchError.engineFailure("Unable to mount network share: \(connectError)")
+                renplay_clear_smb_mount()
+                throw LaunchError.smbUnavailable(
+                    message: "Unable to mount SMB share: \(connectError) Your game listing has been kept.",
+                    needsResync: false
+                )
             }
+            smbMounted = true
         } else {
             renplay_clear_smb_mount()
         }
+
+        let engineRoot = cachedEnginesDirectory.appendingPathComponent(engine.version, isDirectory: true)
+        let cacheStamp = engine.engineSha256 ?? engine.releaseTag
+        let markerURL = engineRoot.appendingPathComponent(".ready_\(cacheStamp)")
+
+        if !fm.fileExists(atPath: markerURL.path) {
+            let zipName = engine.engineArchive.replacingOccurrences(of: ".zip", with: "")
+            guard let zipURL = Bundle.main.url(forResource: zipName, withExtension: "zip", subdirectory: "Engines") else {
+                throw LaunchError.missingEngineArchive(engine.engineArchive)
+            }
+            statusUpdate("Unpacking Ren'Py \(engine.version) runtime...")
+            try await Task.detached(priority: .userInitiated) {
+                let localFM = FileManager.default
+                try? localFM.removeItem(at: engineRoot)
+                try ArchiveExtractor.extractZip(at: zipURL, to: engineRoot)
+                try Data("ok".utf8).write(to: markerURL, options: .atomic)
+            }.value
+        }
+
+        try Self.syncRuntimeOverrides(into: engineRoot)
+
+        let fwSubpath = "Frameworks/\(engine.frameworkName).framework/\(engine.frameworkName)"
+        let fwURL = Bundle.main.bundleURL.appendingPathComponent(fwSubpath)
+        guard fm.fileExists(atPath: fwURL.path) else {
+            throw LaunchError.missingFramework("\(engine.frameworkName).framework")
+        }
+
+        let saveDir = libraryStore.saveDirectory(for: game)
+        let backupDir = libraryStore.backupDirectory(for: game)
+        let logDir = libraryStore.logDirectory(for: game)
+        let multipersistentDir = libraryStore.multipersistentDir
+        let documentsDir = libraryStore.rootDir.deletingLastPathComponent()
+        let screenshotDir = libraryStore.screenshotDirectory(for: game, documentsDir: documentsDir)
+        let screenshotMode = appSettings.screenshotDestination.bridgeMode
+        try fm.createDirectory(at: saveDir, withIntermediateDirectories: true)
+        if let saveItems = try? fm.contentsOfDirectory(at: saveDir, includingPropertiesForKeys: nil) {
+            for item in saveItems {
+                let lower = item.lastPathComponent.lowercased()
+                if lower.hasPrefix("_reload-") && lower.hasSuffix(".save") {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
+        try fm.createDirectory(at: logDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: multipersistentDir, withIntermediateDirectories: true)
+        if appSettings.screenshotDestination != .photos {
+            try? fm.createDirectory(at: screenshotDir, withIntermediateDirectories: true)
+        }
+
+        if appSettings.autoBackupCount > 0 {
+            statusUpdate("Backing up saves...")
+            _ = try? saveManager.createBackup(
+                of: saveDir,
+                to: backupDir,
+                maxBackups: appSettings.autoBackupCount,
+                maxTotalBytes: SaveManager.defaultMaxBackupBytesPerGame,
+                skipIfUnchanged: true
+            )
+        }
+
+        statusUpdate("Starting \(game.displayName)...")
 
         let useGlobal = game.settings.useGlobalSettings
         let safeMode = game.settings.safeMode
@@ -220,16 +295,25 @@ public final class EngineLauncher {
         let initialVolume = appSettings.renpyMasterVolume
         let gameTitle = game.displayName
 
+        // Hand ownership of the active SMB mount over to the scheduled launch timer.
+        smbMounted = false
+        onWillStartEngine()
+
+        // Capture the active scene and show a CoreAnimation-driven launch splash before
+        // hiding SwiftUI windows and blocking the main thread on dlopen + Python startup.
+        renplay_capture_window_scene()
+        self.showLaunchSplash(game: game, gameDir: gameDir, engineVersion: engine.version)
+
         // Schedule engine launch on CFRunLoop rather than GCD main queue so XPC keyboard and UIKit
         // main-queue work continue draining while SDL pumps CFRunLoop during gameplay.
-        let launchTimer = Timer(timeInterval: 0.15, repeats: false) { [weak self] _ in
+        let launchTimer = Timer(timeInterval: 0.18, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 renplay_capture_window_scene()
                 var savedWindows: [(UIWindow, UIViewController?)] = []
                 for scene in UIApplication.shared.connectedScenes {
                     guard let ws = scene as? UIWindowScene else { continue }
-                    for win in ws.windows where win !== self.overlayWindow {
+                    for win in ws.windows where win !== self.overlayWindow && win !== self.launchSplashWindow {
                         savedWindows.append((win, win.rootViewController))
                         win.rootViewController = nil
                         win.isHidden = true
@@ -237,14 +321,18 @@ public final class EngineLauncher {
                 }
 
                 self.overlayPollTimer?.invalidate()
-                let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] timer in
-                    guard let self else {
-                        timer.invalidate()
-                        return
-                    }
-                    if renplay_has_sdl_window() != 0 {
-                        timer.invalidate()
-                        MainActor.assumeIsolated {
+                self.sdlAppearedAt = nil
+                let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        let hasSDL = renplay_has_sdl_window() != 0
+                        if hasSDL && self.sdlAppearedAt == nil {
+                            self.sdlAppearedAt = CACurrentMediaTime()
+                        }
+                        let isReady = renplay_is_engine_ready() != 0
+                        let timedOut = self.sdlAppearedAt.map { CACurrentMediaTime() - $0 >= 3.5 } ?? false
+                        if hasSDL && (isReady || timedOut) {
+                            self.overlayPollTimer?.invalidate()
                             self.overlayPollTimer = nil
                             self.installOverlay(
                                 gameID: game.id,
@@ -262,6 +350,7 @@ public final class EngineLauncher {
                                 initialGestures: gestures,
                                 isSafeMode: safeMode
                             )
+                            self.dismissLaunchSplash(animated: true)
                         }
                     }
                 }
@@ -300,6 +389,7 @@ public final class EngineLauncher {
                 self.overlayPollTimer?.invalidate()
                 self.overlayPollTimer = nil
                 self.removeOverlay()
+                self.dismissLaunchSplash(animated: false)
                 renplay_set_preferred_orientation(0)
                 if rc == 0 {
                     fflush(nil)
@@ -318,6 +408,39 @@ public final class EngineLauncher {
             }
         }
         RunLoop.main.add(launchTimer, forMode: .common)
+    }
+
+    private static func localFolderHasRenPyContent(at gameDir: URL) -> Bool {
+        LibraryStore.isValidRenPyGame(at: gameDir)
+    }
+
+    private static func healDemoFontsIfNeeded(in gameDir: URL) {
+        let fm = FileManager.default
+        let marker = gameDir.appendingPathComponent(LibraryStore.demoMarkerFileName)
+        guard fm.fileExists(atPath: marker.path) else { return }
+        let gameSubdir = gameDir.appendingPathComponent("game", isDirectory: true)
+        let targetFont = gameSubdir.appendingPathComponent("SourceHanSansLite.ttf")
+        guard !fm.fileExists(atPath: targetFont.path) else { return }
+        guard let demoZip = Bundle.main.url(forResource: "TheQuestionDemo", withExtension: "zip")
+            ?? {
+                let direct = Bundle.main.bundleURL.appendingPathComponent("TheQuestionDemo.zip")
+                return fm.fileExists(atPath: direct.path) ? direct : nil
+            }() else {
+            return
+        }
+        let staging = fm.temporaryDirectory.appendingPathComponent("renplay-demo-fonts-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: staging) }
+        guard (try? ArchiveExtractor.extractArchive(at: demoZip, to: staging)) != nil else { return }
+        let locatedRoot = ArchiveExtractor.locateGameRoot(inside: staging)
+        let srcGameDir = locatedRoot.appendingPathComponent("game", isDirectory: true)
+        guard let items = try? fm.contentsOfDirectory(at: srcGameDir, includingPropertiesForKeys: nil) else { return }
+        try? fm.createDirectory(at: gameSubdir, withIntermediateDirectories: true)
+        for item in items where item.pathExtension.lowercased() == "ttf" {
+            let dest = gameSubdir.appendingPathComponent(item.lastPathComponent)
+            if !fm.fileExists(atPath: dest.path) {
+                try? fm.copyItem(at: item, to: dest)
+            }
+        }
     }
 
     private static func resolvedOrientationMode(game: GameEntry, appSettings: AppSettings) -> Int32 {
@@ -417,6 +540,48 @@ public final class EngineLauncher {
         overlayWindow?.isHidden = true
         overlayWindow?.rootViewController = nil
         overlayWindow = nil
+    }
+
+    private func showLaunchSplash(game: GameEntry, gameDir: URL, engineVersion: String) {
+        dismissLaunchSplash(animated: false)
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            return
+        }
+        let coverCandidates = [game.customCoverPath, game.coverRelativePath, game.customHeroPath]
+            .compactMap { $0 }
+            .map { gameDir.appendingPathComponent($0) }
+        let artwork = ArtworkLoader.shared.loadArtwork(candidates: coverCandidates)?.image
+        let status = game.remoteSource != nil
+            ? "Streaming over SMB • Ren'Py \(engineVersion)"
+            : "Loading Ren'Py \(engineVersion)..."
+        let win = GameLaunchSplashWindow(
+            windowScene: scene,
+            gameTitle: game.displayName,
+            statusText: status,
+            artworkImage: artwork
+        )
+        win.alpha = 1.0
+        win.isHidden = false
+        launchSplashWindow = win
+    }
+
+    private func dismissLaunchSplash(animated: Bool) {
+        guard let win = launchSplashWindow else { return }
+        launchSplashWindow = nil
+        if animated {
+            UIView.animate(withDuration: 0.28, delay: 0, options: [.curveEaseOut]) {
+                win.alpha = 0
+            } completion: { _ in
+                win.isHidden = true
+                win.rootViewController = nil
+            }
+        } else {
+            win.isHidden = true
+            win.rootViewController = nil
+        }
     }
 
     // Keep cached and bundled engine packs in sync with RenPlay's periodic command bridge without waiting for an engine rebuild.
@@ -688,6 +853,8 @@ public final class EngineLauncher {
             except Exception:
                 io_buffer_cls = None
 
+        _smb_error_state = {"count": 0}
+
         def _smb_pread_exact(rel_bytes, offset, length):
             if length <= 0:
                 return b""
@@ -696,7 +863,17 @@ public final class EngineLauncher {
             base_ptr = ctypes.addressof(buf)
             while got_total < length:
                 n = pread_fn(rel_bytes, offset + got_total, base_ptr + got_total, length - got_total)
-                if n <= 0:
+                if n < 0:
+                    if _smb_error_state["count"] < 10:
+                        _smb_error_state["count"] += 1
+                        try:
+                            rel_str = rel_bytes.decode("utf-8", "replace") if isinstance(rel_bytes, bytes) else str(rel_bytes)
+                            sys.stderr.write("[RenPlay] SMB read failed for %s at %d (err=%d)\n" % (rel_str, offset + got_total, int(n)))
+                            sys.stderr.flush()
+                        except Exception:
+                            pass
+                    break
+                if n == 0:
                     break
                 got_total += int(n)
             if got_total == length:
@@ -1071,6 +1248,9 @@ public final class EngineLauncher {
             "last_stats_flush": 0.0,
             "frozen_vars": {},
             "saved_textbox_bg": {},
+            "virtual_mouse_pos": None,
+            "ready_ticks": 0,
+            "ready_notified": False,
         }
         _rt_mod._state = _state
 
@@ -1247,6 +1427,7 @@ public final class EngineLauncher {
         _renplay_c_get_ss_mode = None
         _renplay_c_on_ss_saved = None
         _renplay_c_suppress_touch = None
+        _renplay_c_notify_ready = None
 
         try:
             _renplay_self_lib = _renplay_ctypes.CDLL(None)
@@ -1313,6 +1494,11 @@ public final class EngineLauncher {
             if _renplay_c_suppress_touch is not None:
                 _renplay_c_suppress_touch.argtypes = []
                 _renplay_c_suppress_touch.restype = _renplay_ctypes.c_int
+
+            _renplay_c_notify_ready = getattr(_renplay_self_lib, "renplay_bridge_notify_engine_ready", None)
+            if _renplay_c_notify_ready is not None:
+                _renplay_c_notify_ready.argtypes = []
+                _renplay_c_notify_ready.restype = None
         except Exception:
             _renplay_c_consume_cmd = None
 
@@ -1358,6 +1544,27 @@ public final class EngineLauncher {
                     if _ecls is not None:
                         _renplay_ctrl_exc_list.append(_ecls)
         _renplay_control_exceptions = tuple(_renplay_ctrl_exc_list)
+
+        _orig_renpy_load = getattr(renpy, "load", None)
+        if _orig_renpy_load is not None and not getattr(_orig_renpy_load, "_renplay_autoload_wrapped", False):
+            def _renplay_safe_autoload(filename, *args, **kwargs):
+                pending = _state.get("pending_autoload", "")
+                is_startup_autoload = bool(pending) and (_renplay_normalize_slot(filename) == pending)
+                if not is_startup_autoload:
+                    return _orig_renpy_load(filename, *args, **kwargs)
+                try:
+                    return _orig_renpy_load(filename, *args, **kwargs)
+                except _renplay_control_exceptions:
+                    raise
+                except Exception:
+                    _renplay_clear_autoload()
+                    try:
+                        renpy.notify("Could not resume save (incompatible script). Opening Main Menu.")
+                    except Exception:
+                        pass
+                    return None
+            _renplay_safe_autoload._renplay_autoload_wrapped = True
+            renpy.load = _renplay_safe_autoload
 
         def _renplay_open_menu_screen(screen_name):
             try:
@@ -1438,6 +1645,37 @@ public final class EngineLauncher {
                 _renplay_pg_mods.append(_m)
 
         _renplay_pg = _renplay_pg_mods[0] if _renplay_pg_mods else None
+
+        def _renplay_make_mouse_get_pos(orig_fn):
+            def _renplay_mouse_get_pos():
+                vpos = _state.get("virtual_mouse_pos")
+                if vpos is not None:
+                    return vpos
+                return orig_fn()
+            return _renplay_mouse_get_pos
+
+        _renplay_mouse_pg_mods = list(_renplay_pg_mods)
+        for _draw_pkg, _draw_mod in (
+            (getattr(renpy, "gl2", None), "gl2draw"),
+            (getattr(renpy, "gl", None), "gldraw"),
+        ):
+            _dm = getattr(_draw_pkg, _draw_mod, None) if _draw_pkg is not None else None
+            _dpg = getattr(_dm, "pygame", None) if _dm is not None else None
+            if _dpg is not None and _dpg not in _renplay_mouse_pg_mods:
+                _renplay_mouse_pg_mods.append(_dpg)
+
+        for _m in _renplay_mouse_pg_mods:
+            _ms = getattr(_m, "mouse", None)
+            if _ms is None or getattr(_ms, "_renplay_mouse_hooked", False):
+                continue
+            _orig_get_pos = getattr(_ms, "get_pos", None)
+            if _orig_get_pos is None:
+                continue
+            try:
+                _ms.get_pos = _renplay_make_mouse_get_pos(_orig_get_pos)
+                _ms._renplay_mouse_hooked = True
+            except Exception:
+                pass
 
         if _renplay_c_start_input is not None and _renplay_pg_mods:
             def _renplay_has_screen_keyboard():
@@ -1528,6 +1766,7 @@ public final class EngineLauncher {
                                     return None
                             except Exception:
                                 pass
+                            _state["virtual_mouse_pos"] = None
                         return _orig_ctrl_event(ev)
 
                     _ctrl_mod.event = _renplay_controller_event
@@ -1743,81 +1982,136 @@ public final class EngineLauncher {
                 if _renplay_safe_mode:
                     _renplay_post_rpc_reply_obj({"op": "unlock_gallery", "ok": False, "error": "Disabled in Safe Mode"})
                     return
+                _warnings = []
+                _saved_seen_ever = None
+                _saved_seen_images = None
+                _saved_seen_audio = None
+                _flipped_flags = []
                 try:
-                    p = renpy.game.persistent
-                    if getattr(p, "_seen_ever", None) is None or not isinstance(p._seen_ever, dict):
-                        p._seen_ever = {}
-                    namemap = getattr(renpy.game.script, "namemap", {})
-                    for k in namemap.keys():
-                        p._seen_ever[k] = True
+                    p = getattr(renpy.game, "persistent", None)
+                    if p is None:
+                        _renplay_post_rpc_reply_obj({
+                            "op": "unlock_gallery",
+                            "ok": False,
+                            "error": "Persistent storage is not ready yet",
+                        })
+                        return
 
-                    if getattr(p, "_seen_images", None) is None:
-                        try:
-                            p._seen_images = {}
-                        except Exception:
-                            pass
-                    imgs = getattr(renpy.display.image, "images", {})
-                    if isinstance(p._seen_images, dict):
-                        for ik in imgs.keys():
-                            p._seen_images[ik] = True
-                    elif isinstance(p._seen_images, set):
-                        for ik in imgs.keys():
-                            p._seen_images.add(ik)
+                    # Snapshot mutable persistent fields so we can roll back cleanly if saving fails.
+                    _cur_ever = getattr(p, "_seen_ever", None)
+                    if isinstance(_cur_ever, dict):
+                        _saved_seen_ever = dict(_cur_ever)
+                    _cur_imgs = getattr(p, "_seen_images", None)
+                    if isinstance(_cur_imgs, (dict, set)):
+                        _saved_seen_images = _cur_imgs.copy()
+                    _cur_audio = getattr(p, "_seen_audio", None)
+                    if isinstance(_cur_audio, (dict, set)):
+                        _saved_seen_audio = _cur_audio.copy()
 
-                    audio_count = 0
-                    if getattr(p, "_seen_audio", None) is None:
-                        try:
-                            p._seen_audio = {}
-                        except Exception:
-                            pass
-                    _audio_exts = (".ogg", ".mp3", ".wav", ".opus", ".flac", ".m4a", ".aac", ".webm")
+                    # 1. Mark real string labels seen (NEVER dump AST node tuples from namemap;
+                    #    that bloats persistent with 100k+ keys and can break save/load).
+                    label_count = 0
                     try:
-                        for _dir, _fn in renpy.loader.listdirfiles(common=False, game=True):
-                            if _fn and _fn.lower().endswith(_audio_exts):
-                                if isinstance(getattr(p, "_seen_audio", None), dict):
-                                    p._seen_audio[_fn] = True
-                                    audio_count += 1
-                                elif isinstance(getattr(p, "_seen_audio", None), set):
-                                    p._seen_audio.add(_fn)
-                                    audio_count += 1
-                    except Exception:
-                        pass
+                        if getattr(p, "_seen_ever", None) is None or not isinstance(p._seen_ever, dict):
+                            p._seen_ever = {}
+                        namemap = getattr(getattr(renpy.game, "script", None), "namemap", None)
+                        if isinstance(namemap, dict):
+                            _max_labels = 5000
+                            _str_types = (str,) if str is not bytes else (str, unicode)
+                            for k in list(namemap.keys()):
+                                if not isinstance(k, _str_types):
+                                    continue
+                                if k.startswith("_") or " " in k:
+                                    continue
+                                if k not in p._seen_ever:
+                                    p._seen_ever[k] = True
+                                    label_count += 1
+                                if label_count >= _max_labels:
+                                    _warnings.append("Label unlock capped at %d entries" % _max_labels)
+                                    break
+                    except Exception as exc:
+                        _warnings.append("Labels skipped: %s" % str(exc))
 
-                    _gi_cls = getattr(renpy.store, "__GalleryImage", None)
-                    if _gi_cls is not None:
-                        _gi_cls.check_unlock = lambda self, all_prior: True
-                    _gb_cls = getattr(renpy.store, "__GalleryButton", None)
-                    if _gb_cls is not None:
-                        _gb_cls.check_unlock = lambda self: True
-                    _gal_cls = getattr(renpy.store, "Gallery", None)
-                    if _gal_cls is not None and hasattr(_gal_cls, "is_unlocked"):
-                        _gal_cls.is_unlocked = lambda self, *args, **kwargs: True
-                    _mr_cls = getattr(renpy.store, "MusicRoom", None)
-                    if _mr_cls is not None and hasattr(_mr_cls, "is_unlocked"):
-                        _mr_cls.is_unlocked = lambda self, filename: True
+                    # 2. Mark declared display images seen.
+                    image_count = 0
+                    try:
+                        if getattr(p, "_seen_images", None) is None:
+                            p._seen_images = {}
+                        imgs = getattr(getattr(renpy.display, "image", None), "images", None)
+                        if isinstance(imgs, dict):
+                            if isinstance(p._seen_images, dict):
+                                for ik in list(imgs.keys()):
+                                    p._seen_images[ik] = True
+                                    image_count += 1
+                            elif isinstance(p._seen_images, set):
+                                for ik in list(imgs.keys()):
+                                    p._seen_images.add(ik)
+                                    image_count += 1
+                    except Exception as exc:
+                        _warnings.append("Images skipped: %s" % str(exc))
+
+                    # 3. Mark game audio tracks seen.
+                    audio_count = 0
+                    try:
+                        if getattr(p, "_seen_audio", None) is None:
+                            p._seen_audio = {}
+                        _audio_exts = (".ogg", ".mp3", ".wav", ".opus", ".flac", ".m4a", ".aac", ".webm")
+                        if isinstance(getattr(p, "_seen_audio", None), (dict, set)):
+                            for _dir, _fn in renpy.loader.listdirfiles(common=False, game=True):
+                                if _fn and _fn.lower().endswith(_audio_exts):
+                                    if isinstance(p._seen_audio, dict):
+                                        p._seen_audio[_fn] = True
+                                        audio_count += 1
+                                    else:
+                                        p._seen_audio.add(_fn)
+                                        audio_count += 1
+                    except Exception as exc:
+                        _warnings.append("Audio skipped: %s" % str(exc))
+
+                    # 4. Patch gallery/music-room/replay unlock predicates idempotently.
+                    #    Do NOT override Replay.__init__ or global renpy.exports.seen_* functions,
+                    #    as games rely on those for story branching and save/load serialization.
+                    try:
+                        _gi_cls = getattr(renpy.store, "__GalleryImage", None)
+                        if _gi_cls is not None and not getattr(_gi_cls, "_renplay_unlock_hooked", False):
+                            _gi_cls.check_unlock = lambda self, all_prior: True
+                            _gi_cls._renplay_unlock_hooked = True
+                    except Exception as exc:
+                        _warnings.append("GalleryImage hook skipped: %s" % str(exc))
+
+                    try:
+                        _gb_cls = getattr(renpy.store, "__GalleryButton", None)
+                        if _gb_cls is not None and not getattr(_gb_cls, "_renplay_unlock_hooked", False):
+                            _gb_cls.check_unlock = lambda self: True
+                            _gb_cls._renplay_unlock_hooked = True
+                    except Exception as exc:
+                        _warnings.append("GalleryButton hook skipped: %s" % str(exc))
+
+                    try:
+                        _gal_cls = getattr(renpy.store, "Gallery", None)
+                        if _gal_cls is not None and hasattr(_gal_cls, "is_unlocked") and not getattr(_gal_cls, "_renplay_unlock_hooked", False):
+                            _gal_cls.is_unlocked = lambda self, *args, **kwargs: True
+                            _gal_cls._renplay_unlock_hooked = True
+                    except Exception as exc:
+                        _warnings.append("Gallery hook skipped: %s" % str(exc))
+
+                    try:
+                        _mr_cls = getattr(renpy.store, "MusicRoom", None)
+                        if _mr_cls is not None and hasattr(_mr_cls, "is_unlocked") and not getattr(_mr_cls, "_renplay_unlock_hooked", False):
+                            _mr_cls.is_unlocked = lambda self, filename: True
+                            _mr_cls._renplay_unlock_hooked = True
+                    except Exception as exc:
+                        _warnings.append("MusicRoom hook skipped: %s" % str(exc))
+
                     _rp_cls = getattr(renpy.store, "Replay", None)
-                    if _rp_cls is not None:
-                        _rp_cls.get_sensitive = lambda self: True
-                        if not getattr(_rp_cls, "_renplay_unlock_hooked", False):
-                            _orig_rp_init = _rp_cls.__init__
-                            def _renplay_rp_init(self, *args, **kwargs):
-                                _orig_rp_init(self, *args, **kwargs)
-                                if getattr(self, "locked", None) is not False:
-                                    self.locked = False
-                            _rp_cls.__init__ = _renplay_rp_init
+                    try:
+                        if _rp_cls is not None and hasattr(_rp_cls, "get_sensitive") and not getattr(_rp_cls, "_renplay_unlock_hooked", False):
+                            _rp_cls.get_sensitive = lambda self: True
                             _rp_cls._renplay_unlock_hooked = True
+                    except Exception as exc:
+                        _warnings.append("Replay hook skipped: %s" % str(exc))
 
-                    renpy.exports.seen_image = lambda *args, **kwargs: True
-                    renpy.exports.seen_label = lambda *args, **kwargs: True
-                    if hasattr(renpy.exports, "seen_audio"):
-                        renpy.exports.seen_audio = lambda *args, **kwargs: True
-                    if hasattr(renpy, "seen_image"):
-                        renpy.seen_image = lambda *args, **kwargs: True
-                    if hasattr(renpy, "seen_label"):
-                        renpy.seen_label = lambda *args, **kwargs: True
-                    if hasattr(renpy, "seen_audio"):
-                        renpy.seen_audio = lambda *args, **kwargs: True
-
+                    # 5. Clear conditions on live Gallery/MusicRoom/Replay instances in store dicts.
                     gallery_count = 0
                     try:
                         _store_dicts = [renpy.store.__dict__]
@@ -1858,6 +2152,10 @@ public final class EngineLauncher {
                                     try:
                                         if isinstance(obj.always_unlocked, set):
                                             for _track in getattr(obj, "playlist", []):
+                                                try:
+                                                    hash(_track)
+                                                except TypeError:
+                                                    continue
                                                 obj.always_unlocked.add(_track)
                                     except Exception:
                                         pass
@@ -1866,17 +2164,19 @@ public final class EngineLauncher {
                                         obj.locked = False
                                     except Exception:
                                         pass
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _warnings.append("Store scan skipped: %s" % str(exc))
 
+                    # 6. Only flip explicitly named unlock-boolean persistent flags (never broad
+                    #    story flags like scene_*, ending_*, extra_*, bonus_*).
                     flag_count = 0
                     try:
                         _pos_pat = _renplay_re.compile(
-                            r"(?:^|_)(?:gallery|cg|replay|scene|ending|bonus|extra|album|unlock|unlocked)(?:$|_|\d)",
+                            r"(?:^|_)(?:unlock|unlocked)(?:$|_|\d)|^(?:gallery|cg|replay|album)_unlock(?:ed)?(?:$|_|\d)",
                             _renplay_re.I,
                         )
                         _neg_pat = _renplay_re.compile(
-                            r"(?:^|_)(?:hide|hidden|disable|disabled|censor|censored|mute|skip|cheat|debug|hard|bad|fail|block|reset|auto|confirm|prompt|warning|tutorial|sfw|family)(?:$|_|\d)",
+                            r"(?:^|_)(?:hide|hidden|disable|disabled|censor|censored|mute|skip|cheat|debug|hard|bad|fail|block|reset|auto|confirm|prompt|warning|tutorial|sfw|family|migration|migrated|init|initialized|loaded|ready|seen|check|checked)(?:$|_|\d)",
                             _renplay_re.I,
                         )
                         _p_dict = getattr(p, "__dict__", {})
@@ -1894,24 +2194,67 @@ public final class EngineLauncher {
                             if _pos_pat.search(_pks):
                                 try:
                                     setattr(p, _pk, True)
+                                    _flipped_flags.append(_pk)
                                     flag_count += 1
                                 except Exception:
                                     pass
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _warnings.append("Persistent flags skipped: %s" % str(exc))
 
-                    renpy.loadsave.save_persistent()
+                    # Persist safely; roll back in-memory mutations if save_persistent fails.
+                    try:
+                        renpy.loadsave.save_persistent()
+                    except Exception as save_exc:
+                        if _saved_seen_ever is not None:
+                            p._seen_ever = _saved_seen_ever
+                        if _saved_seen_images is not None:
+                            p._seen_images = _saved_seen_images
+                        if _saved_seen_audio is not None:
+                            p._seen_audio = _saved_seen_audio
+                        for _fk in _flipped_flags:
+                            try:
+                                setattr(p, _fk, False)
+                            except Exception:
+                                pass
+                        _renplay_post_rpc_reply_obj({
+                            "op": "unlock_gallery",
+                            "ok": False,
+                            "error": "Could not save persistent data (rolled back): %s" % str(save_exc),
+                        })
+                        return
+
                     renpy.exports.restart_interaction()
                     _renplay_post_rpc_reply_obj({
                         "op": "unlock_gallery",
                         "ok": True,
-                        "images": len(imgs),
-                        "blocks": len(namemap),
+                        "images": image_count,
+                        "blocks": label_count,
                         "audio": audio_count,
                         "galleries": gallery_count,
                         "flags": flag_count,
+                        "warnings": _warnings,
                     })
                 except Exception as exc:
+                    if _saved_seen_ever is not None:
+                        try:
+                            renpy.game.persistent._seen_ever = _saved_seen_ever
+                        except Exception:
+                            pass
+                    if _saved_seen_images is not None:
+                        try:
+                            renpy.game.persistent._seen_images = _saved_seen_images
+                        except Exception:
+                            pass
+                    if _saved_seen_audio is not None:
+                        try:
+                            renpy.game.persistent._seen_audio = _saved_seen_audio
+                        except Exception:
+                            pass
+                    for _fk in _flipped_flags:
+                        try:
+                            setattr(renpy.game.persistent, _fk, False)
+                        except Exception:
+                            pass
                     _renplay_post_rpc_reply_obj({"op": "unlock_gallery", "ok": False, "error": str(exc)})
                 return
             if op == "list_vars":
@@ -1993,6 +2336,15 @@ public final class EngineLauncher {
         _renplay_mtype = _renplay_ctypes.c_int(0)
 
         def _renplay_poll_bridge():
+            if not _state["ready_notified"]:
+                _state["ready_ticks"] += 1
+                if _state["ready_ticks"] >= 2:
+                    _state["ready_notified"] = True
+                    if _renplay_c_notify_ready is not None:
+                        try:
+                            _renplay_c_notify_ready()
+                        except Exception:
+                            pass
             if _state["pending_autoload"] and bool(getattr(store, "main_menu", False)):
                 _slot = _state["pending_autoload"]
                 _state["pending_autoload"] = ""
@@ -2103,15 +2455,24 @@ public final class EngineLauncher {
                         py = int(max(0.0, min(1.0, float(_renplay_my.value))) * max(1, int(ph)))
                         etype = int(_renplay_mtype.value)
                         btn = int(_renplay_mbtn.value)
+                        if etype == 3:
+                            _state["virtual_mouse_pos"] = None
+                            continue
                         if etype == 0:
+                            prev = _state.get("virtual_mouse_pos")
+                            if prev == (px, py):
+                                continue
+                            rel = (px - prev[0], py - prev[1]) if prev is not None else (0, 0)
+                            _state["virtual_mouse_pos"] = (px, py)
                             _renplay_pg.event.post(_renplay_pg.event.Event(
                                 _renplay_pg.MOUSEMOTION,
                                 pos=(px, py),
-                                rel=(0, 0),
+                                rel=rel,
                                 buttons=(0, 0, 0),
                                 renplay_virtual=True,
                             ))
                         elif etype == 1:
+                            _state["virtual_mouse_pos"] = (px, py)
                             _renplay_pg.event.post(_renplay_pg.event.Event(
                                 _renplay_pg.MOUSEBUTTONDOWN,
                                 pos=(px, py),
@@ -2119,6 +2480,7 @@ public final class EngineLauncher {
                                 renplay_virtual=True,
                             ))
                         elif etype == 2:
+                            _state["virtual_mouse_pos"] = (px, py)
                             _renplay_pg.event.post(_renplay_pg.event.Event(
                                 _renplay_pg.MOUSEBUTTONUP,
                                 pos=(px, py),
@@ -2212,5 +2574,195 @@ public final class EngineLauncher {
         if _renplay_poll_bridge not in config.periodic_callbacks:
             config.periodic_callbacks.append(_renplay_poll_bridge)
     """#
+}
+
+private final class GameLaunchSplashWindow: UIWindow {
+    init(windowScene: UIWindowScene, gameTitle: String, statusText: String, artworkImage: UIImage?) {
+        super.init(windowScene: windowScene)
+        self.windowLevel = .statusBar + 5
+        self.isUserInteractionEnabled = false
+        self.backgroundColor = UIColor(red: 0.063, green: 0.067, blue: 0.094, alpha: 1.0)
+        self.isOpaque = true
+        self.rootViewController = GameLaunchSplashViewController(
+            gameTitle: gameTitle,
+            statusText: statusText,
+            artworkImage: artworkImage
+        )
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var canBecomeKey: Bool { false }
+}
+
+private final class GameLaunchSplashViewController: UIViewController {
+    private let gameTitle: String
+    private let statusText: String
+    private let artworkImage: UIImage?
+    private let barTrack = CALayer()
+    private let barIndicator = CALayer()
+
+    init(gameTitle: String, statusText: String, artworkImage: UIImage?) {
+        self.gameTitle = gameTitle
+        self.statusText = statusText
+        self.artworkImage = artworkImage
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(red: 0.063, green: 0.067, blue: 0.094, alpha: 1.0)
+
+        let cardContainer = UIView()
+        cardContainer.translatesAutoresizingMaskIntoConstraints = false
+        cardContainer.layer.shadowColor = UIColor.black.cgColor
+        cardContainer.layer.shadowOpacity = 0.45
+        cardContainer.layer.shadowRadius = 20
+        cardContainer.layer.shadowOffset = CGSize(width: 0, height: 10)
+
+        let displayImage = artworkImage ?? Self.loadAppIcon()
+        if let displayImage {
+            let imageView = UIImageView(image: displayImage)
+            imageView.translatesAutoresizingMaskIntoConstraints = false
+            imageView.contentMode = .scaleAspectFill
+            imageView.clipsToBounds = true
+            imageView.layer.cornerRadius = 24
+            imageView.layer.borderWidth = 1
+            imageView.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
+            cardContainer.addSubview(imageView)
+            NSLayoutConstraint.activate([
+                imageView.leadingAnchor.constraint(equalTo: cardContainer.leadingAnchor),
+                imageView.trailingAnchor.constraint(equalTo: cardContainer.trailingAnchor),
+                imageView.topAnchor.constraint(equalTo: cardContainer.topAnchor),
+                imageView.bottomAnchor.constraint(equalTo: cardContainer.bottomAnchor),
+            ])
+        } else {
+            let badge = UIView()
+            badge.translatesAutoresizingMaskIntoConstraints = false
+            badge.backgroundColor = UIColor(red: 0.14, green: 0.12, blue: 0.24, alpha: 1.0)
+            badge.layer.cornerRadius = 24
+            badge.layer.borderWidth = 1
+            badge.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
+            let monogram = UILabel()
+            monogram.translatesAutoresizingMaskIntoConstraints = false
+            let initial = gameTitle.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2).uppercased()
+            monogram.text = initial.isEmpty ? "RP" : String(initial)
+            monogram.textColor = .white
+            monogram.font = .systemFont(ofSize: 36, weight: .bold)
+            badge.addSubview(monogram)
+            cardContainer.addSubview(badge)
+            NSLayoutConstraint.activate([
+                badge.leadingAnchor.constraint(equalTo: cardContainer.leadingAnchor),
+                badge.trailingAnchor.constraint(equalTo: cardContainer.trailingAnchor),
+                badge.topAnchor.constraint(equalTo: cardContainer.topAnchor),
+                badge.bottomAnchor.constraint(equalTo: cardContainer.bottomAnchor),
+                monogram.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
+                monogram.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+            ])
+        }
+
+        let titleLabel = UILabel()
+        titleLabel.text = gameTitle
+        titleLabel.textColor = .white
+        titleLabel.font = .preferredFont(forTextStyle: .title3)
+        if let desc = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .title3).withSymbolicTraits(.traitBold) {
+            titleLabel.font = UIFont(descriptor: desc, size: 0)
+        }
+        titleLabel.textAlignment = .center
+        titleLabel.numberOfLines = 2
+
+        let statusLabel = UILabel()
+        statusLabel.text = statusText
+        statusLabel.textColor = UIColor.white.withAlphaComponent(0.65)
+        statusLabel.font = .preferredFont(forTextStyle: .footnote)
+        statusLabel.textAlignment = .center
+        statusLabel.numberOfLines = 1
+
+        let barHost = UIView()
+        barHost.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            barHost.widthAnchor.constraint(equalToConstant: 200),
+            barHost.heightAnchor.constraint(equalToConstant: 4),
+        ])
+
+        barTrack.frame = CGRect(x: 0, y: 0, width: 200, height: 4)
+        barTrack.cornerRadius = 2
+        barTrack.backgroundColor = UIColor.white.withAlphaComponent(0.14).cgColor
+        barTrack.masksToBounds = true
+        barHost.layer.addSublayer(barTrack)
+
+        barIndicator.frame = CGRect(x: 0, y: 0, width: 76, height: 4)
+        barIndicator.cornerRadius = 2
+        barIndicator.backgroundColor = UIColor(red: 0.878, green: 0.353, blue: 0.427, alpha: 1.0).cgColor
+        barTrack.addSublayer(barIndicator)
+
+        let stack = UIStackView(arrangedSubviews: [cardContainer, titleLabel, statusLabel, barHost])
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 12
+        stack.setCustomSpacing(20, after: cardContainer)
+        stack.setCustomSpacing(18, after: statusLabel)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let brandLabel = UILabel()
+        brandLabel.text = "RenPlay"
+        brandLabel.textColor = UIColor.white.withAlphaComponent(0.38)
+        brandLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        brandLabel.textAlignment = .center
+        brandLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        view.addSubview(stack)
+        view.addSubview(brandLabel)
+
+        NSLayoutConstraint.activate([
+            cardContainer.widthAnchor.constraint(equalToConstant: 112),
+            cardContainer.heightAnchor.constraint(equalToConstant: 112),
+            stack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -12),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 32),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -32),
+            brandLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            brandLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -18),
+        ])
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        startIndicatorAnimation()
+    }
+
+    private func startIndicatorAnimation() {
+        barIndicator.removeAnimation(forKey: "renplay.splash.slide")
+        let anim = CABasicAnimation(keyPath: "position.x")
+        anim.fromValue = CGFloat(38)
+        anim.toValue = CGFloat(162)
+        anim.duration = 0.95
+        anim.autoreverses = true
+        anim.repeatCount = .infinity
+        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        anim.isRemovedOnCompletion = false
+        barIndicator.add(anim, forKey: "renplay.splash.slide")
+    }
+
+    private static func loadAppIcon() -> UIImage? {
+        if let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let files = primary["CFBundleIconFiles"] as? [String],
+           let name = files.last,
+           let img = UIImage(named: name) {
+            return img
+        }
+        return UIImage(named: "AppIcon")
+    }
 }
 #endif

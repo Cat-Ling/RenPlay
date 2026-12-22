@@ -344,4 +344,20 @@ cat > "$OUT_DIR/metadata/${VER}.json" << EOF
 }
 EOF
 
+# Package The Question SDK demo with SDK fonts once per output directory
+if [ -d "$SDK_ROOT/the_question" ] && [ ! -f "$OUT_DIR/TheQuestionDemo.zip" ]; then
+    DEMO_STAGE="$WORK_DIR/demo_stage"
+    mkdir -p "$DEMO_STAGE"
+    cp -R "$SDK_ROOT/the_question" "$DEMO_STAGE/The Question"
+    if [ -d "$SDK_ROOT/sdk-fonts" ]; then
+        mkdir -p "$DEMO_STAGE/The Question/game"
+        for font_file in "$SDK_ROOT/sdk-fonts"/*.ttf; do
+            [ -f "$font_file" ] && cp "$font_file" "$DEMO_STAGE/The Question/game/"
+        done
+    fi
+    find "$DEMO_STAGE" -name ".DS_Store" -delete
+    (cd "$DEMO_STAGE" && zip -q -r -y "$OUT_DIR/TheQuestionDemo.zip" "The Question")
+    echo "Packaged $OUT_DIR/TheQuestionDemo.zip"
+fi
+
 echo "Built ${FW_NAME}.framework and renpy-${VER}-engine.zip successfully."

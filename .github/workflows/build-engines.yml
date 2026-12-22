@@ -13,29 +13,9 @@ permissions:
   contents: write
 
 jobs:
-  build-engine:
-    name: Build ${{ matrix.version }} (${{ matrix.framework }})
+  build-and-publish-engines:
+    name: Build & Publish Engines (Sequential)
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - tag: '8.6.1.26111705'
-            version: '8.6.1'
-            framework: 'renpy8_6_1'
-          - tag: '8.5.3.26051504'
-            version: '8.5.3'
-            framework: 'renpy8_5_3'
-          - tag: '8.4.1.25072401'
-            version: '8.4.1'
-            framework: 'renpy8_4_1'
-          - tag: '8.3.7.25031702'
-            version: '8.3.7'
-            framework: 'renpy8_3_7'
-          - tag: '7.8.7.25031702'
-            version: '7.8.7'
-            framework: 'renpy7_8_7'
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,65 +27,55 @@ jobs:
           sudo xcodebuild -license accept
           xcodebuild -version
 
-      - name: Build dynamic framework and engine archive
+      - name: Build all dynamic frameworks and engine archives
         env:
           RENPY_MIRROR_REPO: Cat-Ling/renpy-renios-mirror
         run: |
           chmod +x scripts/build_engine.sh
-          ./scripts/build_engine.sh "${{ matrix.tag }}" "${{ matrix.version }}" "${{ matrix.framework }}" "$PWD/out"
+          for spec in \
+            "8.6.2.26112614:8.6.2:renpy8_6_2" \
+            "8.5.3.26051504:8.5.3:renpy8_5_3" \
+            "8.4.1.25072401:8.4.1:renpy8_4_1" \
+            "8.3.7.25031702:8.3.7:renpy8_3_7" \
+            "7.8.7.25031702:7.8.7:renpy7_8_7"
+          do
+            IFS=':' read -r TAG VER FW <<< "$spec"
+            echo "=== Building ${VER} (${FW}) from ${TAG} ==="
+            ./scripts/build_engine.sh "$TAG" "$VER" "$FW" "$PWD/out"
+          done
 
-      - name: Upload engine artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: engine-${{ matrix.version }}
-          path: |
-            out/frameworks/renpy-${{ matrix.version }}-framework.zip
-            out/frameworks/MetalANGLE-${{ matrix.version }}.framework.zip
-            out/engines/renpy-${{ matrix.version }}-engine.zip
-            out/metadata/${{ matrix.version }}.json
-
-  publish-engines:
-    name: Publish Engine Release
-    needs: build-engine
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Generate engines-manifest.json
+      - name: Generate engines-manifest.json and collect assets
         run: |
           python3 - << 'PYEOF'
-          import glob, hashlib, json, os
+          import glob, hashlib, json
 
           entries = []
-          for meta_path in sorted(glob.glob("dist/metadata/*.json")):
+          for meta_path in sorted(glob.glob("out/metadata/*.json")):
               with open(meta_path, "r", encoding="utf-8") as f:
                   entry = json.load(f)
               ver = entry["version"]
-              fw_zip = f"dist/frameworks/renpy-{ver}-framework.zip"
-              eng_zip = f"dist/engines/renpy-{ver}-engine.zip"
+              fw_zip = f"out/frameworks/renpy-{ver}-framework.zip"
+              eng_zip = f"out/engines/renpy-{ver}-engine.zip"
               entry["frameworkSha256"] = hashlib.sha256(open(fw_zip, "rb").read()).hexdigest()
               entry["engineSha256"] = hashlib.sha256(open(eng_zip, "rb").read()).hexdigest()
               entries.append(entry)
 
           entries.sort(key=lambda e: [int(x) for x in e["version"].split(".")], reverse=True)
           manifest = {"schemaVersion": 1, "engines": entries}
-          with open("dist/engines-manifest.json", "w", encoding="utf-8") as f:
+          with open("out/engines-manifest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
           print(json.dumps(manifest, indent=2))
           PYEOF
 
-      - name: Collect release assets
-        run: |
           mkdir -p release_assets
-          METALANGLE_ZIP=$(ls dist/frameworks/MetalANGLE-*.framework.zip | sort -V | tail -n 1)
+          METALANGLE_ZIP=$(ls out/frameworks/MetalANGLE-*.framework.zip | sort -V | tail -n 1)
           cp "$METALANGLE_ZIP" release_assets/MetalANGLE.framework.zip
-          cp dist/frameworks/renpy-*-framework.zip release_assets/
-          cp dist/engines/renpy-*-engine.zip release_assets/
-          cp dist/engines-manifest.json release_assets/
+          cp out/frameworks/renpy-*-framework.zip release_assets/
+          cp out/engines/renpy-*-engine.zip release_assets/
+          cp out/engines-manifest.json release_assets/
+          if [ -f out/TheQuestionDemo.zip ]; then
+            cp out/TheQuestionDemo.zip release_assets/
+          fi
           ls -lh release_assets/
 
       - name: Publish GitHub Release

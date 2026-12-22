@@ -6,18 +6,18 @@ This document describes the architecture, build commands, and hard invariants of
 
 Swift Package targets are declared in [Package.swift](Package.swift) (Swift tools 6.0, iOS 17 deployment target):
 
-- `CSMB2` ([Sources/CSMB2](Sources/CSMB2)): Vendored `libsmb2` (`upstream/`) with iOS `config_shim/` and `csmb_mount_*` wrapper for SMBv2/v3 LAN reads.
+- `CSMB2` ([Sources/CSMB2](Sources/CSMB2)): Vendored `libsmb2` (`upstream/`) with iOS `config_shim/` and `csmb_mount_*` wrapper for SMBv2/v3 network share reads.
 - `CZlib` ([Sources/CZlib](Sources/CZlib)): Thin C shim linking system `zlib`, `bz2`, `lzma`, `archive` (iOS/macOS), and `zstd` (`Package.resolved`).
-- `RenPlayCore` ([Sources/RenPlayCore](Sources/RenPlayCore)): Platform-independent Swift 6 library (builds and runs tests natively on Linux and macOS/iOS). Owns models, JSON stores, save management, version detection, RPA/archive extraction, SMB indexing, and diagnostic scrubbing.
+- `RenPlayCore` ([Sources/RenPlayCore](Sources/RenPlayCore)): Platform-independent Swift 6 library (builds and runs tests natively on Linux and macOS/iOS). Owns models, JSON stores, save management, version detection, RPA/archive extraction, artwork validation, SMB indexing, and diagnostic scrubbing.
 - `CRenPlayBridge` ([Sources/CRenPlayBridge](Sources/CRenPlayBridge)): Objective-C/C runtime bridge compiled for iOS only (`#if TARGET_OS_IOS`). Links `MetalANGLE.framework`, `UIKit`, `AVFoundation`, `Photos`, `QuartzCore`, `StoreKit`, and `CSMB2`.
-- `RenPlay` ([Sources/RenPlay](Sources/RenPlay)): SwiftUI/UIKit application target owning `AppState`, `EngineLauncher`, in-game passthrough HUD (`GameOverlayHUD`), Wi-Fi upload server, AI diagnostics sharing (`AIHelp`), and views.
-- `RenPlayCoreTests` ([Tests/RenPlayCoreTests](Tests/RenPlayCoreTests)): Swift Testing suite covering archive extraction, RPA parsing, engine detection/selection, SMB manifests, save management, gesture defaults, and privacy scrubbing.
+- `RenPlay` ([Sources/RenPlay](Sources/RenPlay)): SwiftUI/UIKit application target owning `AppState`, `EngineLauncher`, passthrough In-Game Overlay (`GameOverlayHUD`), `ArtworkLoader`, Wi-Fi Transfer server, AI diagnostics sharing (`AIHelp`), and views.
+- `RenPlayCoreTests` ([Tests/RenPlayCoreTests](Tests/RenPlayCoreTests)): Swift Testing suite covering archive extraction, RPA parsing, artwork inspection, engine detection/selection, SMB manifests, save management, gesture defaults, and privacy scrubbing.
 
 Companion runtime scripts live in [scripts/](scripts/) and detailed design notes live in [docs/](docs/):
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Process lifecycle, `dlopen` ordering, SDL `UIWindowScene` swizzling, `engine_main.py`, and `99renplay_overrides.rpy` bridge.
-- [docs/INPUT_AND_OVERLAY.md](docs/INPUT_AND_OVERLAY.md): Virtual mouse, multi-touch gesture recognizers and touch-mouse suppression, sentinel keyboard bridge, and passthrough overlay window.
-- [docs/STORAGE_SAVES_AND_SMB.md](docs/STORAGE_SAVES_AND_SMB.md): App sandbox layout, archive extraction, SMB LAN streaming, save slot auto-load / `savetoken`, and screenshot destinations.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Process lifecycle, `dlopen` ordering, SDL `UIWindowScene` swizzling, `engine_main.py`, `99renplay_overrides.rpy` bridge, and artwork validation.
+- [docs/INPUT_AND_OVERLAY.md](docs/INPUT_AND_OVERLAY.md): Virtual Mouse, multi-touch gesture recognizers and touch-mouse suppression, sentinel keyboard bridge, and passthrough In-Game Overlay window.
+- [docs/STORAGE_SAVES_AND_SMB.md](docs/STORAGE_SAVES_AND_SMB.md): App sandbox layout, archive extraction, SMB streaming and pre-flight checks, save slot auto-load / `savetoken`, Kept Saves, and screenshot destinations.
 - [BUILDING.md](BUILDING.md): Prerequisites, local builds, engine rebuilds, and CI workflows.
 - [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md): Dependency provenance and licenses.
 
@@ -31,7 +31,7 @@ swift test --filter RenPlayCoreTests
 xtool dev build --ipa -c release
 ```
 
-To fetch the prebuilt dynamic Ren'Py `.framework` bundles (`7.8.7`, `8.3.7`, `8.4.1`, `8.5.3`, `8.6.1`), `MetalANGLE.framework`, and Python script archives into `BundleResources/`:
+To fetch the prebuilt dynamic Ren'Py `.framework` bundles (`7.8.7`, `8.3.7`, `8.4.1`, `8.5.3`, `8.6.2`), `MetalANGLE.framework`, and Python script archives into `BundleResources/`:
 
 ```sh
 ./scripts/fetch_engines.sh

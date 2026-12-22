@@ -1,6 +1,11 @@
 name: Build RenPlay Unsigned IPA
 
 on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       engines_release:
@@ -9,7 +14,7 @@ on:
         type: string
         default: 'engines-v1'
       app_tag:
-        description: 'Release tag for the built IPA (leave empty for build-only or v1.0.0-<sha>)'
+        description: 'Explicit release tag (e.g. v1.0.0). Leave empty for rolling nightly.'
         required: false
         type: string
         default: ''
@@ -22,13 +27,51 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
 jobs:
   test-core:
     name: Run RenPlayCore Unit Tests
     runs-on: ubuntu-24.04
+    outputs:
+      should_build_ipa: ${{ steps.changes.outputs.should_build_ipa }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether IPA build is needed
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "should_build_ipa=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BEFORE="${{ github.event.before }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            echo "should_build_ipa=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BUILD_NEEDED=false
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              README.md|AGENTS.md|CLAUDE.md|BUILDING.md|THIRD-PARTY-NOTICES.md|llms.txt|REUSE.toml|COPYING|docs/*|LICENSES/*|.github/workflows/build-engines.yml)
+                ;;
+              *)
+                BUILD_NEEDED=true
+                break
+                ;;
+            esac
+          done < <(git diff --name-only "${BEFORE}..${GITHUB_SHA}")
+
+          echo "should_build_ipa=${BUILD_NEEDED}" >> "$GITHUB_OUTPUT"
+          echo "should_build_ipa=${BUILD_NEEDED}"
 
       - name: Install archive and compression dev dependencies
         run: sudo apt-get update && sudo apt-get install -y zlib1g-dev libarchive-dev p7zip-full xz-utils zstd bzip2
@@ -47,13 +90,62 @@ jobs:
   build-ipa:
     name: Build Unsigned IPA
     needs: test-core
+    if: ${{ needs.test-core.outputs.should_build_ipa == 'true' }}
     runs-on: macos-15
+    outputs:
+      release_mode: ${{ steps.version.outputs.release_mode }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
+      ipa_name: ${{ steps.version.outputs.ipa_name }}
     env:
       NSUnbufferedIO: 'YES'
       GIT_TERMINAL_PROMPT: '0'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Determine version and stamp RenPlay-Info.plist
+        id: version
+        run: |
+          PLIST="RenPlay-Info.plist"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          INPUT_TAG="${{ github.event.inputs.app_tag }}"
+
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            RELEASE_MODE="tag"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [ -n "$INPUT_TAG" ]; then
+            RELEASE_MODE="tag"
+            RELEASE_TAG="$INPUT_TAG"
+          else
+            RELEASE_MODE="nightly"
+            RELEASE_TAG="nightly"
+          fi
+
+          if [ "$RELEASE_MODE" = "tag" ]; then
+            DISPLAY_VER="${RELEASE_TAG#v}"
+            CANDIDATE_SHORT="${DISPLAY_VER%%-*}"
+            if [[ "$CANDIDATE_SHORT" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+              SHORT_VER="$CANDIDATE_SHORT"
+            else
+              SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")
+            fi
+            IPA_NAME="RenPlay-${RELEASE_TAG}.ipa"
+          else
+            BASE_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")
+            SHORT_VER="$BASE_VER"
+            DISPLAY_VER="${BASE_VER}-nightly.${SHORT_SHA}"
+            IPA_NAME="RenPlay-nightly.ipa"
+          fi
+
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${SHORT_VER}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :RenPlayDisplayVersion ${DISPLAY_VER}" "$PLIST" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :RenPlayDisplayVersion string ${DISPLAY_VER}" "$PLIST"
+
+          echo "Stamped plist: CFBundleShortVersionString=${SHORT_VER}, CFBundleVersion=${GITHUB_RUN_NUMBER}, RenPlayDisplayVersion=${DISPLAY_VER}"
+          echo "release_mode=${RELEASE_MODE}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Select Xcode
         run: |
@@ -87,10 +179,12 @@ jobs:
           xtool dev build --ipa -c release
           ls -lh xtool/*.ipa
 
-      - name: Strip signatures for clean sideloading
+      - name: Strip signatures, repackage, and write checksums
+        env:
+          IPA_NAME: ${{ steps.version.outputs.ipa_name }}
         run: |
           IPA_SRC=$(ls xtool/*.ipa | head -n 1)
-          mkdir -p repack
+          mkdir -p repack dist
           unzip -q "$IPA_SRC" -d repack
           APP_PATH=$(find repack/Payload -maxdepth 1 -name "*.app" | head -n 1)
           codesign --remove-signature "$APP_PATH" 2>/dev/null || true
@@ -98,22 +192,41 @@ jobs:
             while IFS= read -r -d '' f; do
               codesign --remove-signature "$f" 2>/dev/null || true
             done
-          mkdir -p dist
-          (cd repack && zip -q -r -y "../dist/RenPlay.ipa" Payload)
-          ls -lh dist/RenPlay.ipa
+          (cd repack && zip -q -r -y "../dist/${IPA_NAME}" Payload)
+          (cd dist && shasum -a 256 "${IPA_NAME}" > SHA256SUMS.txt)
+          python3 - << 'PYEOF'
+          import json
+          from pathlib import Path
+          manifest_path = Path("BundleResources/Engines/engines-manifest.json")
+          if manifest_path.is_file():
+              data = json.loads(manifest_path.read_text(encoding="utf-8"))
+              vers = [e["version"] for e in data.get("engines", []) if "version" in e]
+              vers.sort(key=lambda v: [int(x) for x in v.split(".")])
+              Path("dist/bundled-engines.txt").write_text(", ".join(vers), encoding="utf-8")
+          else:
+              Path("dist/bundled-engines.txt").write_text("unknown", encoding="utf-8")
+          PYEOF
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+          cat dist/bundled-engines.txt
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: RenPlay-ipa
-          path: dist/RenPlay.ipa
+          path: dist/*
 
   publish-release:
     name: Publish IPA Release
     needs: build-ipa
-    if: ${{ github.event.inputs.publish_release != 'false' }}
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.publish_release != 'false' }}
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download IPA artifact
         uses: actions/download-artifact@v4
         with:
@@ -123,15 +236,147 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_MODE: ${{ needs.build-ipa.outputs.release_mode }}
+          TAG: ${{ needs.build-ipa.outputs.release_tag }}
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
-          TAG="${{ github.event.inputs.app_tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="v1.0.0-${SHORT_SHA}"
+          ENGINES_LIST=$(cat dist/bundled-engines.txt 2>/dev/null || echo "unknown")
+          BUILD_DATE=$(date -u +'%Y-%m-%d %H:%M UTC')
+
+          if [ "$RELEASE_MODE" = "tag" ]; then
+            if [[ "$TAG" == *-* ]]; then
+              RELEASE_FLAGS="--prerelease --latest=false"
+            else
+              RELEASE_FLAGS="--latest"
+            fi
+
+            PREV_TAG=""
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' "${TAG}^" 2>/dev/null || true)
+            else
+              PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+            fi
+
+            {
+              if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+                TAG_OBJ_TYPE=$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)
+                if [ "$TAG_OBJ_TYPE" = "tag" ]; then
+                  TAG_MSG=$(git tag -l --format='%(contents)' "${TAG}" | sed -e '/./,$!d')
+                  COMMIT_SUBJ=$(git log -1 --pretty=format:'%s' "${TAG}^{commit}")
+                  if [ -n "$TAG_MSG" ] && [ "$TAG_MSG" != "$COMMIT_SUBJ" ]; then
+                    printf '%s\n\n' "$TAG_MSG"
+                  fi
+                fi
+              fi
+
+              echo "## What's Changed"
+              if [ -n "$PREV_TAG" ]; then
+                LOG_RANGE="${PREV_TAG}..${GITHUB_SHA}"
+                COMMITS=$(git log --no-merges --pretty=format:'- %s (%h)' "$LOG_RANGE")
+              else
+                COMMITS=$(git log --no-merges -n 50 --pretty=format:'- %s (%h)' "$GITHUB_SHA")
+              fi
+              if [ -n "$COMMITS" ]; then
+                printf '%s\n\n' "$COMMITS"
+              else
+                echo "- No code changes recorded since previous release."
+                echo ""
+              fi
+
+              echo "## Details"
+              echo "- **Bundled Ren'Py Engines:** ${ENGINES_LIST}"
+              echo "- **Compatibility:** iOS / iPadOS 17+, unsigned IPA (no JIT required)"
+              echo "- **Build:** \`${SHORT_SHA}\` (${BUILD_DATE})"
+              if [ -n "$PREV_TAG" ]; then
+                echo "- **Full Changelog:** https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+              fi
+            } > release_notes.md
+
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+            # shellcheck disable=SC2086
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "RenPlay ${TAG}" \
+              --notes-file release_notes.md \
+              $RELEASE_FLAGS \
+              dist/*.ipa dist/SHA256SUMS.txt
+
+            # Keep rolling nightly at or ahead of any stable/tag release on main.
+            git fetch origin main --tags --force 2>/dev/null || true
+            if git merge-base --is-ancestor "$GITHUB_SHA" origin/main 2>/dev/null; then
+              if ! git rev-parse -q --verify "refs/tags/nightly" >/dev/null \
+                || ! git merge-base --is-ancestor "$GITHUB_SHA" "refs/tags/nightly" 2>/dev/null; then
+                echo "Fast-forwarding rolling nightly release to ${TAG} (${SHORT_SHA})..."
+                mkdir -p nightly_dist
+                cp dist/*.ipa nightly_dist/RenPlay-nightly.ipa
+                (cd nightly_dist && sha256sum RenPlay-nightly.ipa > SHA256SUMS.txt)
+                {
+                  echo "> [!NOTE]"
+                  echo "> Synced with \`${TAG}\` (\`${SHORT_SHA}\`, ${BUILD_DATE}) so Nightly is never behind the latest release."
+                  echo ""
+                  echo "## Details"
+                  echo "- **Bundled Ren'Py Engines:** ${ENGINES_LIST}"
+                  echo "- **Compatibility:** iOS / iPadOS 17+, unsigned IPA (no JIT required)"
+                } > nightly_notes.md
+
+                git config user.name "github-actions[bot]"
+                git config user.email "github-actions[bot]@users.noreply.github.com"
+                gh release delete "nightly" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
+                git tag -d "nightly" 2>/dev/null || true
+                git tag -f "nightly" "$GITHUB_SHA"
+                git push origin "refs/tags/nightly" --force
+
+                gh release create "nightly" \
+                  --repo "$GITHUB_REPOSITORY" \
+                  --target "$GITHUB_SHA" \
+                  --prerelease \
+                  --latest=false \
+                  --title "RenPlay Nightly (${SHORT_SHA})" \
+                  --notes-file nightly_notes.md \
+                  nightly_dist/RenPlay-nightly.ipa nightly_dist/SHA256SUMS.txt
+              fi
+            fi
+          else
+            LAST_TAG=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+
+            {
+              echo "> [!WARNING]"
+              echo "> Automated rolling nightly pre-release from \`main\` at \`${SHORT_SHA}\` (${BUILD_DATE})."
+              echo ""
+              echo "## Changes Since ${LAST_TAG:-Previous Commits}"
+              if [ -n "$LAST_TAG" ]; then
+                COMMITS=$(git log --no-merges --pretty=format:'- %s (%h)' "${LAST_TAG}..${GITHUB_SHA}")
+                if [ -z "$COMMITS" ]; then
+                  COMMITS=$(git log --no-merges -n 1 --pretty=format:'- %s (%h)' "$GITHUB_SHA")
+                fi
+              else
+                COMMITS=$(git log --no-merges -n 20 --pretty=format:'- %s (%h)' "$GITHUB_SHA")
+              fi
+              printf '%s\n\n' "$COMMITS"
+
+              echo "## Details"
+              echo "- **Bundled Ren'Py Engines:** ${ENGINES_LIST}"
+              echo "- **Compatibility:** iOS / iPadOS 17+, unsigned IPA (no JIT required)"
+              if [ -n "$LAST_TAG" ]; then
+                echo "- **Compare:** https://github.com/${GITHUB_REPOSITORY}/compare/${LAST_TAG}...${SHORT_SHA}"
+              fi
+            } > release_notes.md
+
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+
+            gh release delete "nightly" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
+            git tag -d "nightly" 2>/dev/null || true
+            git tag -f "nightly" "$GITHUB_SHA"
+            git push origin "refs/tags/nightly" --force
+
+            gh release create "nightly" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --latest=false \
+              --title "RenPlay Nightly (${SHORT_SHA})" \
+              --notes-file release_notes.md \
+              dist/*.ipa dist/SHA256SUMS.txt
           fi
-          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
-          gh release create "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "RenPlay $TAG" \
-            --notes "Unsigned RenPlay iOS IPA (built from commit \`$SHORT_SHA\`) bundling multi-version Ren'Py engine frameworks (7.8.7, 8.3.7, 8.4.1, 8.5.3, 8.6.1)." \
-            dist/RenPlay.ipa

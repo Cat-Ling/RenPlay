@@ -86,6 +86,8 @@ let package = Package(
             name: "RenPlay",
             dependencies: ["RenPlayCore", "CRenPlayBridge"],
             linkerSettings: [
+                .linkedFramework("AVKit", .when(platforms: [.iOS])),
+                .linkedFramework("Photos", .when(platforms: [.iOS])),
                 .linkedFramework("PhotosUI", .when(platforms: [.iOS])),
             ]
         ),

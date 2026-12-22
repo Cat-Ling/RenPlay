@@ -13,7 +13,8 @@ enum {
     CZLIB_ARCHIVE_ERR_FORMAT = -2,
     CZLIB_ARCHIVE_ERR_UNSAFE_PATH = -3,
     CZLIB_ARCHIVE_ERR_ENCRYPTED = -4,
-    CZLIB_ARCHIVE_ERR_IO = -5
+    CZLIB_ARCHIVE_ERR_IO = -5,
+    CZLIB_ARCHIVE_ERR_WRONG_PASSWORD = -6
 };
 
 // Returns 0 to extract into out_rel, 1 to skip entry, -1 on unsafe path, -2 on other error.
@@ -38,6 +39,15 @@ int czlib_inflate(
     const uint8_t *in_buf,
     size_t in_len,
     int raw_deflate,
+    uint8_t **out_buf,
+    size_t *out_len
+);
+
+int czlib_inflate_bounded(
+    const uint8_t *in_buf,
+    size_t in_len,
+    int raw_deflate,
+    size_t max_out,
     uint8_t **out_buf,
     size_t *out_len
 );
@@ -97,6 +107,17 @@ int czlib_inflate_stream_slice(
 );
 
 // Streams extraction of 7z, RAR/RAR5, ZIP/ZIP64, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, CAB, ISO, and XAR.
+int czlib_extract_archive_with_password(
+    const char *archive_path,
+    const char *dest_dir,
+    const char *password,
+    czlib_path_transform_fn transform_cb,
+    czlib_progress_fn progress_cb,
+    void *userdata,
+    char *err_buf,
+    size_t err_cap
+);
+
 int czlib_extract_archive(
     const char *archive_path,
     const char *dest_dir,

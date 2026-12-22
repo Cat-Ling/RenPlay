@@ -8,18 +8,18 @@
 |---|---|
 | **[RenPlayCore](Sources/RenPlayCore)** | Pure-Swift game library store, streaming multi-format archive extractor, RPA reader, Ren'Py version detector/selector, SMB manifest indexer, and save manager. |
 | **[CRenPlayBridge](Sources/CRenPlayBridge)** | Objective-C/C bridge handling `dlopen` engine loading, `MetalANGLE` GLES-on-Metal preload, SDL2/SDL3 `UIWindowScene` swizzling, native keyboard input, multi-touch gesture recognizers, `AVPlayer` video hooks, and `PHPhotoLibrary` screenshot export. |
-| **[CSMB2](Sources/CSMB2)** | Vendored `libsmb2` client providing range-read (`renplay_smb_pread`) streaming over SMBv2/v3 LAN shares without downloading game assets ahead of time. |
-| **[RenPlay App](Sources/RenPlay)** | SwiftUI interface, game library, fullscreen asset gallery, Wi-Fi HTTP uploader, passthrough in-game HUD overlay, and privacy-scrubbed AI diagnostics export. |
-| **[Engine Packs](scripts/fetch_engines.sh)** | Prebuilt `renpy7_8_7` (Py 2.7/SDL2), `renpy8_3_7` (Py 3.9/SDL2), `renpy8_4_1` (Py 3.12/SDL2), `renpy8_5_3` (Py 3.12/SDL2), and `renpy8_6_1` (Py 3.12/SDL3). |
+| **[CSMB2](Sources/CSMB2)** | Vendored `libsmb2` client providing range-read (`renplay_smb_pread`) streaming over SMBv2/v3 network shares without downloading game assets ahead of time. |
+| **[RenPlay App](Sources/RenPlay)** | SwiftUI interface, game library, fullscreen asset gallery, Wi-Fi HTTP uploader, passthrough In-Game Overlay, and privacy-scrubbed AI diagnostics export. |
+| **[Engine Packs](scripts/fetch_engines.sh)** | Prebuilt `renpy7_8_7` (Py 2.7/SDL2), `renpy8_3_7` (Py 3.9/SDL2), `renpy8_4_1` (Py 3.12/SDL2), `renpy8_5_3` (Py 3.12/SDL2), and `renpy8_6_2` (Py 3.12/SDL3). |
 
 ## Features
 
 - **Multi-version engine matching**: Automatic Ren'Py version detection from `vc_version.py`, `__init__.py`, `script_version.txt`, `lib/`, `cache/*.rpyb`, or `.rpyc` headers, with per-game engine pinning.
-- **Direct archive & folder import**: Supports `.zip` (including ZIP64 and Deflate/Zstandard/LZMA), `.7z`, `.rar`, `.tar.*`, `.apk`, folder import, Files app dropzone scanning, HTTP URL download, and browser-based Wi-Fi upload.
-- **LAN SMB streaming**: Browse SMBv2/v3 shares, index loose assets and `.rpa` byte ranges into `.renplay_smb_index.tsv`, and play directly over Wi-Fi.
-- **Direct save launch & Save Manager**: Resume the newest save slot from a game page or tap any save card to launch directly into that save; keep orphaned saves across delete/re-import, manage ZIP backups, and relink save folders.
-- **Mobile controls & multi-touch gestures**: Passthrough floating HUD, toggleable quick bar, virtual mouse trackpad with vector pointer, native iOS keyboard bridge with Esc/Ctrl/Alt modifiers, and customizable multi-finger tap/swipe gestures.
-- **Runtime tools & diagnostics**: Live variable inspector/freezer, dialogue progress tracker, gallery unlocker, device variant overrides, safe mode, configurable screenshot destination (`Documents` / `Photos`), and **Share Diagnostics for AI**.
+- **Direct archive & folder import**: Supports `.zip` (including ZIP64 and Deflate/Zstandard/LZMA), `.7z`, `.rar`, `.tar.*`, `.apk`, folder import, Files app dropzone scanning, HTTP URL download, and browser-based Wi-Fi Transfer.
+- **SMB streaming**: Browse SMBv2/v3 network shares, index loose assets and `.rpa` byte ranges into `.renplay_smb_index.tsv`, verify remote accessibility before launch, and play directly over Wi-Fi without downloading full game packs.
+- **Direct save launch & Save Manager**: Resume the newest save slot from a game page or tap any save card to launch directly into that save; keep Kept Saves across delete/re-import, manage ZIP backups, and relink Save Folders.
+- **Mobile controls & multi-touch gestures**: Passthrough In-Game Overlay, toggleable Quick Bar (Rollback, Keyboard, Toggle Skip, Quick Save), Virtual Mouse trackpad with vector pointer, native iOS keyboard bridge with Esc/Ctrl/Alt modifiers, and customizable multi-finger tap/swipe gestures.
+- **Runtime tools & diagnostics**: Live Variable Editor/freezer, Dialogue Progress tracker, Gallery Unlocker, Device Variants overrides, Safe Mode, configurable screenshot destination (`Documents Folder` / `Photos App` / `Documents & Photos`), and **Share Diagnostics for AI**.
 
 ## Requirements & Sideloading
 
@@ -45,8 +45,8 @@ See [BUILDING.md](BUILDING.md) for prerequisites, rebuilding engine frameworks w
 | [CLAUDE.md](CLAUDE.md) | Quick agent reference and verification commands |
 | [BUILDING.md](BUILDING.md) | Build prerequisites, engine pack builds, and CI release pipeline |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Process lifecycle, `dlopen` runtime bridge, and Python override hooks |
-| [docs/INPUT_AND_OVERLAY.md](docs/INPUT_AND_OVERLAY.md) | Virtual mouse, multi-touch gesture filtering, keyboard bridge, and overlay HUD |
-| [docs/STORAGE_SAVES_AND_SMB.md](docs/STORAGE_SAVES_AND_SMB.md) | Sandbox storage, save auto-load mechanics, SMBv2 streaming, and screenshots |
+| [docs/INPUT_AND_OVERLAY.md](docs/INPUT_AND_OVERLAY.md) | Virtual Mouse, multi-touch gesture filtering, keyboard bridge, and In-Game Overlay |
+| [docs/STORAGE_SAVES_AND_SMB.md](docs/STORAGE_SAVES_AND_SMB.md) | Sandbox storage, save auto-load mechanics, SMB streaming, artwork validation, and screenshots |
 | [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) | Third-party dependencies, licenses, and notice pointers |
 | [Resources/Give-to-AI-with-logs.txt](Resources/Give-to-AI-with-logs.txt) | Bundled troubleshooting reference attached by **Share Diagnostics for AI** |
 

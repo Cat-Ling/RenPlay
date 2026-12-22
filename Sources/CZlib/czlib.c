@@ -6,7 +6,7 @@
 #include <string.h>
 #include <zlib.h>
 
-static int run_inflate(const uint8_t *in_buf, size_t in_len, int window_bits, uint8_t **out_buf, size_t *out_len) {
+static int run_inflate(const uint8_t *in_buf, size_t in_len, int window_bits, size_t max_out, uint8_t **out_buf, size_t *out_len) {
     if (!out_buf || !out_len) {
         return Z_STREAM_ERROR;
     }
@@ -30,6 +30,7 @@ static int run_inflate(const uint8_t *in_buf, size_t in_len, int window_bits, ui
 
     size_t cap = in_len < 1024 ? 4096 : in_len * 4;
     if (cap < 4096) cap = 4096;
+    if (max_out > 0 && cap > max_out) cap = max_out;
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) {
         inflateEnd(&strm);
@@ -39,12 +40,20 @@ static int run_inflate(const uint8_t *in_buf, size_t in_len, int window_bits, ui
     size_t total = 0;
     for (;;) {
         if (total == cap) {
+            if (max_out > 0 && cap >= max_out) {
+                free(buf);
+                inflateEnd(&strm);
+                return Z_BUF_ERROR;
+            }
             if (cap > SIZE_MAX / 2) {
                 free(buf);
                 inflateEnd(&strm);
                 return Z_MEM_ERROR;
             }
             size_t new_cap = cap * 2;
+            if (max_out > 0 && new_cap > max_out) {
+                new_cap = max_out;
+            }
             uint8_t *grown = (uint8_t *)realloc(buf, new_cap);
             if (!grown) {
                 free(buf);
@@ -83,11 +92,15 @@ static int run_inflate(const uint8_t *in_buf, size_t in_len, int window_bits, ui
 }
 
 int czlib_inflate(const uint8_t *in_buf, size_t in_len, int raw_deflate, uint8_t **out_buf, size_t *out_len) {
-    return run_inflate(in_buf, in_len, raw_deflate ? -MAX_WBITS : MAX_WBITS, out_buf, out_len);
+    return run_inflate(in_buf, in_len, raw_deflate ? -MAX_WBITS : MAX_WBITS, 0, out_buf, out_len);
+}
+
+int czlib_inflate_bounded(const uint8_t *in_buf, size_t in_len, int raw_deflate, size_t max_out, uint8_t **out_buf, size_t *out_len) {
+    return run_inflate(in_buf, in_len, raw_deflate ? -MAX_WBITS : MAX_WBITS, max_out, out_buf, out_len);
 }
 
 int czlib_gunzip(const uint8_t *in_buf, size_t in_len, uint8_t **out_buf, size_t *out_len) {
-    return run_inflate(in_buf, in_len, 16 + MAX_WBITS, out_buf, out_len);
+    return run_inflate(in_buf, in_len, 16 + MAX_WBITS, 0, out_buf, out_len);
 }
 
 int czlib_deflate(const uint8_t *in_buf, size_t in_len, int raw_deflate, int level, uint8_t **out_buf, size_t *out_len) {

@@ -1,6 +1,6 @@
 # RenPlay
 
-> Native iOS and iPadOS visual novel player for Ren'Py games (versions 7.8.7 through 8.6.1), built with Swift 6, SwiftUI, Objective-C/C, MetalANGLE, and xtool. No JIT required.
+> Native iOS and iPadOS visual novel player for Ren'Py games (versions 7.8.7 through 8.6.2), built with Swift 6, SwiftUI, Objective-C/C, MetalANGLE, and xtool. No JIT required.
 
 ## Core Documentation
 
@@ -11,9 +11,17 @@
 
 ## Technical Subsystems
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Dynamic engine loading, MetalANGLE preloading, `UIWindowScene` swizzling, `engine_main.py`, and `99renplay_overrides.rpy`.
-- [docs/INPUT_AND_OVERLAY.md](docs/INPUT_AND_OVERLAY.md): Virtual mouse trackpad, multi-touch gesture remapping, native iOS keyboard bridge, and passthrough overlay window.
-- [docs/STORAGE_SAVES_AND_SMB.md](docs/STORAGE_SAVES_AND_SMB.md): Storage layout, streaming archive extraction, SMBv2/v3 LAN playback, save slot auto-loading, and screenshot routing.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Dynamic engine loading, MetalANGLE preloading, `UIWindowScene` swizzling, `engine_main.py`, `99renplay_overrides.rpy`, and artwork validation.
+- [docs/INPUT_AND_OVERLAY.md](docs/INPUT_AND_OVERLAY.md): Virtual Mouse trackpad, Quick Bar, multi-touch gesture remapping, native iOS keyboard bridge, and passthrough In-Game Overlay window.
+- [docs/STORAGE_SAVES_AND_SMB.md](docs/STORAGE_SAVES_AND_SMB.md): Storage layout, streaming archive extraction, SMB streaming and pre-flight verification, Kept Saves, save slot auto-loading, and screenshot routing.
+
+## Terminology
+
+- **SMB / SMB Network Share / SMB Share**: Streamed games hosted over SMBv2/v3 shares (indexed in `.renplay_smb_index.tsv`; refreshed via **Sync Scripts**).
+- **In-Game Overlay / Overlay button / Quick Bar / FPS Counter / Virtual Mouse**: Passthrough runtime controls rendered over SDL.
+- **Rollback**: Single-step or continuous rewind of dialogue inside the Quick Bar or Touch Gestures.
+- **Kept Saves**: Save Folders preserved after removing a game from the library.
+- **Screenshot Destination**: `Documents Folder`, `Photos App`, or `Documents & Photos`.
 
 ## Player Support Guide
 

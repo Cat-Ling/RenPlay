@@ -18,14 +18,14 @@ struct LibraryView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var searchText = ""
     @State private var sortOrder: LibrarySortOrder = .recent
-    @State private var filterCategory: GameCategory?
+    @State private var filterCategoryID: String?
     @State private var activePickerMode: SideloadPickerMode?
     @State private var showImportOptions = false
     @State private var showWiFiUpload = false
     @State private var showURLDownload = false
     @State private var showSMBBrowser = false
     @State private var showStorageManager = false
-    @State private var showSettingsSheet = false
+    @State private var showCategoriesManager = false
     @State private var gamePendingDelete: GameEntry?
     @State private var gamePendingRename: GameEntry?
     @State private var renameText = ""
@@ -33,18 +33,55 @@ struct LibraryView: View {
     @State private var smbEditTarget: GameEntry?
     @State private var exportedBackupURL: URL?
 
-    private var hasCategorizedGames: Bool {
-        appState.games.contains { $0.category != nil }
+    private static let uncategorizedFilterID = "__uncategorized__"
+
+    private var activeCategoriesWithCounts: [(category: CustomGameCategory, count: Int)] {
+        appState.appSettings.categories.compactMap { cat in
+            let c = appState.games.reduce(0) { $0 + ($1.effectiveCategoryID == cat.id ? 1 : 0) }
+            return c > 0 ? (cat, c) : nil
+        }
+    }
+
+    private var uncategorizedCount: Int {
+        let validIDs = Set(appState.appSettings.categories.map(\.id))
+        return appState.games.reduce(0) { total, g in
+            if let cid = g.effectiveCategoryID, validIDs.contains(cid) {
+                return total
+            }
+            return total + 1
+        }
+    }
+
+    private var showCategoryStrip: Bool {
+        !appState.games.isEmpty && (!activeCategoriesWithCounts.isEmpty || filterCategoryID != nil)
     }
 
     private var filteredGames: [GameEntry] {
-        var base = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var base = query.isEmpty
             ? appState.games
-            : appState.games.filter {
-                $0.displayName.localizedCaseInsensitiveContains(searchText)
+            : appState.games.filter { game in
+                if game.displayName.localizedCaseInsensitiveContains(query) { return true }
+                if game.folderName.localizedCaseInsensitiveContains(query) { return true }
+                if let ver = game.gameVersion, ver.localizedCaseInsensitiveContains(query) { return true }
+                if let formatted = game.formattedVersion, formatted.localizedCaseInsensitiveContains(query) { return true }
+                if let eng = game.detectedEngineVersion, eng.localizedCaseInsensitiveContains(query) { return true }
+                if let remote = game.remoteSource {
+                    if remote.host.localizedCaseInsensitiveContains(query) { return true }
+                    if remote.share.localizedCaseInsensitiveContains(query) { return true }
+                }
+                return false
             }
-        if let filterCategory {
-            base = base.filter { $0.category == filterCategory }
+        if let filterCategoryID {
+            if filterCategoryID == Self.uncategorizedFilterID {
+                let validIDs = Set(appState.appSettings.categories.map(\.id))
+                base = base.filter { g in
+                    guard let cid = g.effectiveCategoryID else { return true }
+                    return !validIDs.contains(cid)
+                }
+            } else {
+                base = base.filter { $0.effectiveCategoryID == filterCategoryID }
+            }
         }
         switch sortOrder {
         case .recent:
@@ -62,15 +99,33 @@ struct LibraryView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    importBannerCard
-
                     if appState.wifiServer.hasActiveTransfers && !showWiFiUpload {
                         wifiTransferBanner
                     }
 
                     if appState.games.isEmpty && !appState.isImporting {
                         emptyLibraryCard
+                    } else if filteredGames.isEmpty {
+                        if showCategoryStrip {
+                            categoryFilterStrip
+                        }
+                        sectionHeaderBar
+                        ContentUnavailableView {
+                            Label("No Matching Games", systemImage: "magnifyingglass")
+                        } description: {
+                            Text("Try a different search term or category filter.")
+                        } actions: {
+                            Button("Clear Filters") {
+                                searchText = ""
+                                filterCategoryID = nil
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .padding(.top, 28)
                     } else {
+                        if showCategoryStrip {
+                            categoryFilterStrip
+                        }
                         sectionHeaderBar
                         if appState.appSettings.libraryLayoutMode == .list {
                             listLayoutView
@@ -91,6 +146,9 @@ struct LibraryView: View {
                         importMenuItems
                     }
                     Menu("Library Options", systemImage: "ellipsis.circle") {
+                        Button("Manage Categories", systemImage: "tag") {
+                            showCategoriesManager = true
+                        }
                         Button("Backup All Saves", systemImage: "externaldrive.badge.timemachine") {
                             exportedBackupURL = appState.backupAllSaves()
                         }
@@ -99,10 +157,6 @@ struct LibraryView: View {
                         }
                         Button("Scan Import Folder", systemImage: "arrow.clockwise") {
                             appState.scanDropzones(silentIfEmpty: false)
-                        }
-                        Divider()
-                        Button("Settings", systemImage: "gearshape") {
-                            showSettingsSheet = true
                         }
                     }
                 }
@@ -146,8 +200,15 @@ struct LibraryView: View {
                         }
                 }
             }
-            .sheet(isPresented: $showSettingsSheet) {
-                SettingsView(appState: appState, showDoneButton: true)
+            .sheet(isPresented: $showCategoriesManager) {
+                NavigationStack {
+                    CategoriesSettingsView(appState: appState)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("Done") { showCategoriesManager = false }
+                            }
+                        }
+                }
             }
             .sheet(item: $gameSettingsTarget) { target in
                 GameSettingsSheet(appState: appState, gameID: target.id)
@@ -188,7 +249,7 @@ struct LibraryView: View {
             }
             .gameDeletionDialog(pending: $gamePendingDelete, appState: appState)
             .refreshable {
-                appState.refreshLibrary()
+                await appState.refreshLibraryAsync()
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
@@ -198,47 +259,7 @@ struct LibraryView: View {
             .onChange(of: appState.appSettings) {
                 appState.saveAppSettings()
             }
-            .overlay {
-                if appState.isImporting && !showWiFiUpload {
-                    importProgressOverlay
-                } else if appState.isLaunching {
-                    launchProgressOverlay
-                }
-            }
         }
-    }
-
-    private var importBannerCard: some View {
-        Button {
-            showImportOptions = true
-        } label: {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Import Games")
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                    Text(".zip • .apk • .7z • .rar • .tar.* • SMB")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.82))
-                        .lineLimit(1)
-                }
-                Spacer()
-                Image(systemName: "plus")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(.white)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .background(
-                LinearGradient(
-                    colors: [Color(red: 0.16, green: 0.50, blue: 0.98), Color(red: 0.10, green: 0.40, blue: 0.88)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-            .clipShape(.rect(cornerRadius: 14))
-        }
-        .buttonStyle(.plain)
     }
 
     @ViewBuilder
@@ -257,7 +278,7 @@ struct LibraryView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        Text(activeJob.map { "\($0.phase == .importing ? "Importing" : "Uploading") • \(Int($0.progress * 100))%" } ?? appState.wifiServer.statusText)
+                        Text(activeJob.map { "\($0.phase == .importing ? "Importing" : "Uploading") · \(Int($0.progress * 100))%" } ?? appState.wifiServer.statusText)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -277,36 +298,76 @@ struct LibraryView: View {
         .buttonStyle(.plain)
     }
 
-    private var sectionHeaderBar: some View {
-        HStack(spacing: 8) {
-            Text("Games • \(filteredGames.count)")
-                .font(.headline)
-            Spacer()
+    private var categoryFilterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                categoryFilterChip(
+                    title: "All",
+                    count: appState.games.count,
+                    dotHex: nil,
+                    isSelected: filterCategoryID == nil
+                ) {
+                    filterCategoryID = nil
+                }
 
-            if hasCategorizedGames {
-                Menu {
-                    Button("All Categories") { filterCategory = nil }
-                    Divider()
-                    ForEach(GameCategory.allCases, id: \.self) { cat in
-                        Button {
-                            filterCategory = cat
-                        } label: {
-                            if filterCategory == cat {
-                                Label(cat.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(cat.displayName)
-                            }
-                        }
+                ForEach(activeCategoriesWithCounts, id: \.category.id) { entry in
+                    categoryFilterChip(
+                        title: entry.category.name,
+                        count: entry.count,
+                        dotHex: entry.category.hexColor,
+                        isSelected: filterCategoryID == entry.category.id
+                    ) {
+                        filterCategoryID = (filterCategoryID == entry.category.id) ? nil : entry.category.id
                     }
-                } label: {
-                    Image(systemName: filterCategory == nil ? "tag" : "tag.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(filterCategory.map { Color(category: $0) } ?? .primary)
-                        .padding(7)
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .clipShape(.rect(cornerRadius: 8))
+                }
+
+                if uncategorizedCount > 0 && !activeCategoriesWithCounts.isEmpty {
+                    categoryFilterChip(
+                        title: "Uncategorized",
+                        count: uncategorizedCount,
+                        dotHex: nil,
+                        isSelected: filterCategoryID == Self.uncategorizedFilterID
+                    ) {
+                        filterCategoryID = (filterCategoryID == Self.uncategorizedFilterID) ? nil : Self.uncategorizedFilterID
+                    }
                 }
             }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func categoryFilterChip(
+        title: String,
+        count: Int,
+        dotHex: UInt32?,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let dotHex {
+                    Circle()
+                        .fill(isSelected ? Color.white : Color(hexColor: dotHex))
+                        .frame(width: 6, height: 6)
+                }
+                Text("\(title) \(count)")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(isSelected ? Color(.systemBackground) : Color.primary)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(isSelected ? Color.primary : Color(.secondarySystemFill))
+            .clipShape(.capsule)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var sectionHeaderBar: some View {
+        HStack(spacing: 8) {
+            Text("\(filteredGames.count) \(filteredGames.count == 1 ? "Game" : "Games")")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Spacer()
 
             HStack(spacing: 2) {
                 Button {
@@ -315,7 +376,7 @@ struct LibraryView: View {
                     Image(systemName: appState.appSettings.libraryLayoutMode == .list ? "square.grid.2x2" : "list.bullet")
                         .font(.subheadline)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 6)
                 }
                 Menu {
                     ForEach(LibrarySortOrder.allCases, id: \.self) { order in
@@ -333,7 +394,7 @@ struct LibraryView: View {
                     Image(systemName: "arrow.up.arrow.down")
                         .font(.subheadline)
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 6)
                 }
             }
             .foregroundStyle(.primary)
@@ -358,6 +419,7 @@ struct LibraryView: View {
                     .buttonStyle(.borderedProminent)
                 Button("Try Demo") { appState.installDemoGame() }
                     .buttonStyle(.bordered)
+                    .disabled(appState.isDemoInstalled || appState.isImporting)
             }
         }
         .frame(maxWidth: .infinity)
@@ -368,31 +430,41 @@ struct LibraryView: View {
     }
 
     private var listLayoutView: some View {
-        LazyVStack(spacing: 10) {
-            ForEach(filteredGames) { game in
+        let items = filteredGames
+        return LazyVStack(spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, game in
                 NavigationLink(value: game) {
                     GameListRowView(
                         game: game,
-                        coverURL: coverURL(for: game),
+                        category: appState.category(for: game),
+                        coverURLs: coverURLs(for: game),
                         resolvedEngine: appState.resolvedEngine(for: game)?.version
                     )
                 }
                 .buttonStyle(.plain)
                 .contextMenu { cardContextMenu(for: game) }
+
+                if index < items.count - 1 {
+                    Divider()
+                        .padding(.leading, 68)
+                }
             }
         }
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(.rect(cornerRadius: 12))
     }
 
     private var gridLayoutView: some View {
         LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 160, maximum: 230), spacing: 14)],
-            spacing: 14
+            columns: [GridItem(.adaptive(minimum: 145, maximum: 200), spacing: 12)],
+            spacing: 16
         ) {
             ForEach(filteredGames) { game in
                 NavigationLink(value: game) {
                     GameCardView(
                         game: game,
-                        coverURL: coverURL(for: game),
+                        category: appState.category(for: game),
+                        coverURLs: coverURLs(for: game),
                         resolvedEngine: appState.resolvedEngine(for: game)?.version
                     )
                 }
@@ -434,23 +506,33 @@ struct LibraryView: View {
             gamePendingRename = game
         }
         Menu("Category", systemImage: "tag") {
-            Button("None") {
+            Button {
                 var copy = game
-                copy.category = nil
+                copy.setCategoryID(nil)
                 appState.updateGame(copy)
+            } label: {
+                if game.effectiveCategoryID == nil {
+                    Label("None", systemImage: "checkmark")
+                } else {
+                    Text("None")
+                }
             }
-            ForEach(GameCategory.allCases, id: \.self) { cat in
+            ForEach(appState.appSettings.categories) { cat in
                 Button {
                     var copy = game
-                    copy.category = cat
+                    copy.setCategoryID(cat.id)
                     appState.updateGame(copy)
                 } label: {
-                    if game.category == cat {
-                        Label(cat.displayName, systemImage: "checkmark")
+                    if game.effectiveCategoryID == cat.id {
+                        Label(cat.name, systemImage: "checkmark")
                     } else {
-                        Text(cat.displayName)
+                        Text(cat.name)
                     }
                 }
+            }
+            Divider()
+            Button("Manage Categories...", systemImage: "slider.horizontal.3") {
+                showCategoriesManager = true
             }
         }
         Divider()
@@ -475,7 +557,7 @@ struct LibraryView: View {
             activePickerMode = .folder
         }
         Divider()
-        Button("Network Share (SMB)", systemImage: "externaldrive.connected.to.line.below") {
+        Button("SMB Network Share", systemImage: "externaldrive.connected.to.line.below") {
             showSMBBrowser = true
         }
         Button("Wi-Fi Transfer", systemImage: "wifi") {
@@ -489,232 +571,169 @@ struct LibraryView: View {
         }
     }
 
-    private var importProgressOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.45).ignoresSafeArea()
-            VStack(spacing: 12) {
-                ProgressView(value: appState.importProgress)
-                    .progressViewStyle(.linear)
-                Text("Importing")
-                    .font(.headline)
-                Text(appState.importStatus)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .padding(20)
-            .frame(maxWidth: 300)
-            .background(.regularMaterial)
-            .clipShape(.rect(cornerRadius: 16))
-        }
-    }
-
-    private var launchProgressOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.45).ignoresSafeArea()
-            VStack(spacing: 12) {
-                ProgressView()
-                Text(appState.launchStatus)
-                    .font(.headline)
-                    .multilineTextAlignment(.center)
-            }
-            .padding(24)
-            .background(.regularMaterial)
-            .clipShape(.rect(cornerRadius: 16))
-        }
-    }
-
-    private func coverURL(for game: GameEntry) -> URL? {
-        if let rel = game.customCoverPath ?? game.coverRelativePath {
-            return appState.libraryStore.gameDirectory(for: game).appendingPathComponent(rel)
-        }
-        return nil
+    private func coverURLs(for game: GameEntry) -> [URL] {
+        let dir = appState.libraryStore.gameDirectory(for: game)
+        return [game.customCoverPath, game.coverRelativePath]
+            .compactMap { $0 }
+            .map { dir.appendingPathComponent($0) }
     }
 }
 
 private struct GameListRowView: View {
     let game: GameEntry
-    let coverURL: URL?
+    let category: CustomGameCategory?
+    let coverURLs: [URL]
     let resolvedEngine: String?
 
     var body: some View {
         HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(Color(category: game.category))
-                .frame(width: 4)
-                .padding(.vertical, 6)
+            Color.clear
+                .frame(width: 44, height: 44)
+                .overlay {
+                    GameArtworkView(
+                        title: game.displayName,
+                        accentHexColor: category?.hexColor,
+                        candidateURLs: coverURLs,
+                        fitPadding: 4
+                    )
+                }
+                .clipped()
+                .clipShape(.rect(cornerRadius: 8))
 
-            if let coverURL, let uiImage = UIImage(contentsOfFile: coverURL.path) {
-                Color.clear
-                    .frame(width: 46, height: 46)
-                    .overlay {
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFill()
-                    }
-                    .clipped()
-                    .clipShape(.rect(cornerRadius: 8))
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(game.displayName)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(game.remoteSource != nil ? "LAN" : "Ren'Py")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(game.remoteSource != nil ? Color.teal : Color.indigo)
-                        .clipShape(.rect(cornerRadius: 5))
-
-                    Text(subtitleText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if let category {
+                        Circle()
+                            .fill(Color(hexColor: category.hexColor))
+                            .frame(width: 7, height: 7)
+                    }
+                    Text(game.displayName)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                 }
+
+                Text(subtitleText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
         }
-        .padding(.leading, 6)
-        .padding(.trailing, 14)
-        .padding(.vertical, 10)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(.rect(cornerRadius: 12))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .contentShape(.rect)
     }
 
     private var subtitleText: String {
         var parts: [String] = []
-        if let v = game.gameVersion, !v.isEmpty {
-            parts.append("Ver. \(v)")
+        if game.remoteSource != nil {
+            parts.append("SMB")
+        }
+        if let ver = game.formattedVersion {
+            parts.append(ver)
         } else if let eng = resolvedEngine ?? game.detectedEngineVersion {
-            parts.append("Engine \(eng)")
+            parts.append("Ren'Py \(eng)")
         }
         if let bytes = game.sizeBytes, bytes > 0 {
             parts.append(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
         }
-        return parts.isEmpty ? "Ready" : parts.joined(separator: " • ")
+        return parts.isEmpty ? "Ready" : parts.joined(separator: " · ")
     }
 }
 
 private struct GameCardView: View {
     let game: GameEntry
-    let coverURL: URL?
+    let category: CustomGameCategory?
+    let coverURLs: [URL]
     let resolvedEngine: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             // Cover sits in an overlay so wide aspect ratios cannot widen the grid column.
             Color.clear
                 .frame(maxWidth: .infinity)
-                .frame(height: 118)
+                .frame(height: 112)
                 .overlay {
-                    coverImage
+                    GameArtworkView(
+                        title: game.displayName,
+                        accentHexColor: category?.hexColor,
+                        candidateURLs: coverURLs,
+                        fitPadding: 8
+                    )
                 }
                 .clipped()
-                .overlay(alignment: .topLeading) {
-                    HStack(spacing: 4) {
-                        if let category = game.category {
-                            Circle()
-                                .fill(Color(category: category))
-                                .frame(width: 8, height: 8)
-                                .padding(5)
-                                .background(.ultraThinMaterial)
-                                .clipShape(.circle)
-                        }
-                        if game.remoteSource != nil {
-                            Label("LAN", systemImage: "network")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(.ultraThinMaterial)
-                                .clipShape(.rect(cornerRadius: 6))
-                        }
-                    }
-                    .padding(6)
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    if let ver = resolvedEngine ?? game.detectedEngineVersion {
-                        Text("v\(ver)")
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .lineLimit(1)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(.ultraThinMaterial)
-                            .clipShape(.rect(cornerRadius: 6))
-                            .padding(6)
-                    }
-                }
                 .clipShape(.rect(cornerRadius: 12))
 
-            Text(game.displayName)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(2, reservesSpace: true)
-                .multilineTextAlignment(.leading)
+            if let category {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color(hexColor: category.hexColor))
+                        .frame(width: 6, height: 6)
+                    Text(game.displayName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2, reservesSpace: true)
+                        .multilineTextAlignment(.leading)
+                }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
-
-            if let last = game.lastPlayedAt {
-                Text(last, style: .relative)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
             } else {
-                Text("Never played")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                Text(game.displayName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2, reservesSpace: true)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
             }
+
+            Text(cardFooterText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
-        .padding(10)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(.rect(cornerRadius: 14))
-        .contentShape(.rect(cornerRadius: 14))
+        .contentShape(.rect(cornerRadius: 12))
     }
 
-    @ViewBuilder
-    private var coverImage: some View {
-        if let coverURL,
-           let uiImage = UIImage(contentsOfFile: coverURL.path) {
-            Image(uiImage: uiImage)
-                .resizable()
-                .scaledToFill()
-        } else {
-            LinearGradient(
-                colors: [.indigo.opacity(0.7), .cyan.opacity(0.5)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .overlay {
-                Image(systemName: "books.vertical.fill")
-                    .font(.title)
-                    .foregroundStyle(.white.opacity(0.85))
-            }
+    private var cardFooterText: String {
+        var parts: [String] = []
+        if game.remoteSource != nil {
+            parts.append("SMB")
         }
+        if let ver = game.formattedVersion {
+            parts.append(ver)
+        } else if let eng = resolvedEngine ?? game.detectedEngineVersion {
+            parts.append("Ren'Py \(eng)")
+        }
+        if let last = game.lastPlayedAt {
+            parts.append(last.formatted(.relative(presentation: .numeric)))
+        } else {
+            parts.append("Never played")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
 extension Color {
-    init(category: GameCategory?) {
-        guard let category else {
-            self = .blue
+    init(hexColor: UInt32?) {
+        guard let hex = hexColor else {
+            self = .accentColor
             return
         }
-        let hex = category.hexColor
         self.init(
             red: Double((hex >> 16) & 0xFF) / 255.0,
             green: Double((hex >> 8) & 0xFF) / 255.0,
             blue: Double(hex & 0xFF) / 255.0
         )
+    }
+
+    init(category: GameCategory?) {
+        self.init(hexColor: category?.hexColor)
     }
 }
 

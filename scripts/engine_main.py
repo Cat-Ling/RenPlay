@@ -248,6 +248,8 @@ def _install_renplay_smb_loader(renpy_mod):
         except Exception:
             io_buffer_cls = None
 
+    _smb_error_state = {"count": 0}
+
     def _smb_pread_exact(rel_bytes, offset, length):
         if length <= 0:
             return b""
@@ -256,7 +258,17 @@ def _install_renplay_smb_loader(renpy_mod):
         base_ptr = ctypes.addressof(buf)
         while got_total < length:
             n = pread_fn(rel_bytes, offset + got_total, base_ptr + got_total, length - got_total)
-            if n <= 0:
+            if n < 0:
+                if _smb_error_state["count"] < 10:
+                    _smb_error_state["count"] += 1
+                    try:
+                        rel_str = rel_bytes.decode("utf-8", "replace") if isinstance(rel_bytes, bytes) else str(rel_bytes)
+                        sys.stderr.write("[RenPlay] SMB read failed for %s at %d (err=%d)\n" % (rel_str, offset + got_total, int(n)))
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+                break
+            if n == 0:
                 break
             got_total += int(n)
         if got_total == length:

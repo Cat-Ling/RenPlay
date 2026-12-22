@@ -276,10 +276,10 @@ struct SMBBrowserView: View {
                         }
                     }
                 } header: {
-                    Text("Discovered on LAN")
+                    Text("Discovered on Local Network")
                 }
             }
-            .navigationTitle("Network Shares")
+            .navigationTitle("SMB Network Shares")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -637,6 +637,9 @@ private struct SMBShareListView: View {
             }
             Button("Cancel", role: .cancel) {}
         }
+        .refreshable {
+            await loadShares()
+        }
         .task {
             await loadShares()
         }
@@ -666,8 +669,16 @@ private struct SMBFolderBrowserView: View {
     let onDone: () -> Void
 
     @State private var items: [SMBRemoteItem] = []
+    @State private var searchText = ""
     @State private var isLoading = true
     @State private var errorMessage: String?
+    @State private var archivePendingImport: SMBRemoteItem?
+
+    private var filteredItems: [SMBRemoteItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return items }
+        return items.filter { $0.name.localizedCaseInsensitiveContains(query) }
+    }
 
     private var looksLikeGameHere: Bool {
         SMBClient.looksLikeRenPyGame(items: items)
@@ -738,9 +749,11 @@ private struct SMBFolderBrowserView: View {
                 }
             } else if items.isEmpty {
                 ContentUnavailableView("Empty Folder", systemImage: "folder")
+            } else if filteredItems.isEmpty {
+                ContentUnavailableView.search(text: searchText)
             } else {
                 Section(path.isEmpty ? "/\(share)" : "/\(share)/\(path)") {
-                    ForEach(items) { item in
+                    ForEach(filteredItems) { item in
                         if item.isDirectory {
                             NavigationLink {
                                 SMBFolderBrowserView(
@@ -780,13 +793,45 @@ private struct SMBFolderBrowserView: View {
                                 }
                             }
                         } else {
-                            HStack {
-                                Label(item.name, systemImage: "doc")
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                            let isArchive = ArchiveExtractor.isSupportedArchive(URL(fileURLWithPath: item.name))
+                            if isArchive {
+                                Button {
+                                    archivePendingImport = item
+                                } label: {
+                                    HStack {
+                                        Label {
+                                            Text(item.name)
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                        } icon: {
+                                            Image(systemName: "doc.zipper")
+                                                .foregroundStyle(.tint)
+                                        }
+                                        Spacer()
+                                        Text(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Image(systemName: "arrow.down.circle")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.tint)
+                                    }
+                                }
+                                .disabled(appState.isImporting)
+                                .contextMenu {
+                                    Button("Download & Import Archive", systemImage: "arrow.down.circle") {
+                                        archivePendingImport = item
+                                    }
+                                }
+                            } else {
+                                HStack {
+                                    Label(item.name, systemImage: "doc")
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
@@ -795,6 +840,10 @@ private struct SMBFolderBrowserView: View {
         }
         .navigationTitle(folderTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "Filter folders & files")
+        .refreshable {
+            await loadDirectory()
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -813,24 +862,51 @@ private struct SMBFolderBrowserView: View {
         }
         .overlay {
             if appState.isImporting {
+                let clamped = min(1.0, max(0.0, appState.importProgress))
                 ZStack {
                     Color.black.opacity(0.45).ignoresSafeArea()
                     VStack(spacing: 12) {
-                        ProgressView(value: appState.importProgress)
-                            .progressViewStyle(.linear)
-                        Text("Adding to Library")
+                        Text(appState.importTitle)
                             .font(.headline)
-                        Text(appState.importStatus)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        ProgressView(value: clamped)
+                            .progressViewStyle(.linear)
+                        HStack {
+                            Text(appState.importStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 8)
+                            Text("\(Int((clamped * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(20)
-                    .frame(maxWidth: 300)
+                    .frame(maxWidth: 320)
                     .background(.regularMaterial)
                     .clipShape(.rect(cornerRadius: 16))
                 }
             }
+        }
+        .alert(
+            "Import Archive?",
+            isPresented: Binding(
+                get: { archivePendingImport != nil },
+                set: { if !$0 { archivePendingImport = nil } }
+            ),
+            presenting: archivePendingImport
+        ) { item in
+            Button("Download & Import") {
+                archivePendingImport = nil
+                importArchive(item)
+            }
+            Button("Cancel", role: .cancel) {
+                archivePendingImport = nil
+            }
+        } message: { item in
+            let sizeText = ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file)
+            Text("'\(item.name)' (\(sizeText)) will be downloaded to your device and extracted into your library.")
         }
         .task {
             await loadDirectory()
@@ -861,6 +937,21 @@ private struct SMBFolderBrowserView: View {
                 preferredName: preferredName
             )
             if ok {
+                onDone()
+            }
+        }
+    }
+
+    private func importArchive(_ item: SMBRemoteItem) {
+        Task {
+            let ok = await appState.importRemoteSMBArchive(
+                server: server,
+                password: password,
+                share: share,
+                remotePath: item.relativePath,
+                fileName: item.name
+            )
+            if ok || appState.pendingArchivePassword != nil {
                 onDone()
             }
         }

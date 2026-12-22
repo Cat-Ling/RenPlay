@@ -4,6 +4,9 @@
 import Foundation
 
 public final class SaveManager: Sendable {
+    public static let defaultMaxBackupBytesPerGame: Int64 = 150 * 1024 * 1024
+    private static let lastSignatureFileName = ".renplay_last_backup_sig"
+
     public init() {}
 
     private func normalizedSaveFilename(for url: URL) -> String? {
@@ -106,12 +109,27 @@ public final class SaveManager: Sendable {
         }
     }
 
+    private func saveSetSignature(for payload: [(String, Data)]) -> String {
+        payload
+            .sorted { $0.0 < $1.0 }
+            .map { name, data in "\(name):\(data.count):\(ZlibCodec.crc32(data))" }
+            .joined(separator: "\n")
+    }
+
     @discardableResult
-    public func createBackup(of saveDir: URL, to backupDir: URL, maxBackups: Int) throws -> URL? {
+    public func createBackup(
+        of saveDir: URL,
+        to backupDir: URL,
+        maxBackups: Int,
+        maxTotalBytes: Int64 = SaveManager.defaultMaxBackupBytesPerGame,
+        skipIfUnchanged: Bool = false
+    ) throws -> URL? {
         let fm = FileManager.default
         guard fm.fileExists(atPath: saveDir.path) else { return nil }
         let items = (try? fm.contentsOfDirectory(at: saveDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-        let saveFiles = items.filter { normalizedSaveFilename(for: $0) != nil }
+        let saveFiles = items
+            .filter { normalizedSaveFilename(for: $0) != nil }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
         guard !saveFiles.isEmpty else { return nil }
 
         var payload: [(String, Data)] = []
@@ -122,22 +140,57 @@ public final class SaveManager: Sendable {
         }
         guard !payload.isEmpty else { return nil }
 
+        let sig = saveSetSignature(for: payload)
+        let sigURL = backupDir.appendingPathComponent(Self.lastSignatureFileName)
+        if skipIfUnchanged {
+            let existing = listBackups(in: backupDir)
+            if !existing.isEmpty,
+               let previousSig = try? String(contentsOf: sigURL, encoding: .utf8),
+               previousSig == sig {
+                pruneBackups(in: backupDir, maxBackups: maxBackups, maxTotalBytes: maxTotalBytes)
+                return nil
+            }
+        }
+
         try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "yyyyMMdd-HHmmss"
-        let backupURL = backupDir.appendingPathComponent("saves-\(fmt.string(from: Date())).zip")
+        let stamp = fmt.string(from: Date())
+        var backupURL = backupDir.appendingPathComponent("saves-\(stamp).zip")
+        var suffix = 2
+        while fm.fileExists(atPath: backupURL.path) {
+            backupURL = backupDir.appendingPathComponent("saves-\(stamp)-\(suffix).zip")
+            suffix += 1
+        }
         try ArchiveExtractor.createZip(fromFiles: payload, to: backupURL)
+        try? sig.write(to: sigURL, atomically: true, encoding: .utf8)
 
-        if maxBackups > 0 {
-            let existing = listBackups(in: backupDir)
-            if existing.count > maxBackups {
-                for stale in existing.dropFirst(maxBackups) {
-                    try? fm.removeItem(at: stale.url)
-                }
+        pruneBackups(in: backupDir, maxBackups: maxBackups, maxTotalBytes: maxTotalBytes)
+        return backupURL
+    }
+
+    public func pruneBackups(
+        in backupDir: URL,
+        maxBackups: Int,
+        maxTotalBytes: Int64 = SaveManager.defaultMaxBackupBytesPerGame
+    ) {
+        let fm = FileManager.default
+        var existing = listBackups(in: backupDir)
+        if maxBackups > 0, existing.count > maxBackups {
+            for stale in existing.dropFirst(maxBackups) {
+                try? fm.removeItem(at: stale.url)
+            }
+            existing = Array(existing.prefix(maxBackups))
+        }
+        if maxTotalBytes > 0, existing.count > 1 {
+            var total: Int64 = existing.reduce(0) { $0 + max(0, $1.fileSize) }
+            while total > maxTotalBytes, existing.count > 1 {
+                let oldest = existing.removeLast()
+                try? fm.removeItem(at: oldest.url)
+                total -= max(0, oldest.fileSize)
             }
         }
-        return backupURL
     }
 
     public func listBackups(in backupDir: URL) -> [BackupEntry] {
@@ -160,7 +213,12 @@ public final class SaveManager: Sendable {
             .sorted { $0.createdAt > $1.createdAt }
     }
 
-    public func importSaves(from sourceURL: URL, into saveDir: URL, backupDir: URL?) throws -> Int {
+    public func importSaves(
+        from sourceURL: URL,
+        into saveDir: URL,
+        backupDir: URL?,
+        maxBackups: Int = 3
+    ) throws -> Int {
         let fm = FileManager.default
         try fm.createDirectory(at: saveDir, withIntermediateDirectories: true)
 
@@ -169,7 +227,12 @@ public final class SaveManager: Sendable {
             let dst = saveDir.appendingPathComponent(normalizedName)
             if fm.fileExists(atPath: dst.path) {
                 if let backupDir {
-                    _ = try? createBackup(of: saveDir, to: backupDir, maxBackups: 10)
+                    _ = try? createBackup(
+                        of: saveDir,
+                        to: backupDir,
+                        maxBackups: max(1, maxBackups),
+                        skipIfUnchanged: true
+                    )
                 }
                 try fm.removeItem(at: dst)
             }
@@ -179,7 +242,12 @@ public final class SaveManager: Sendable {
 
         if ArchiveExtractor.isSupportedArchive(sourceURL) {
             if let backupDir {
-                _ = try? createBackup(of: saveDir, to: backupDir, maxBackups: 10)
+                _ = try? createBackup(
+                    of: saveDir,
+                    to: backupDir,
+                    maxBackups: max(1, maxBackups),
+                    skipIfUnchanged: true
+                )
             }
             let tempDir = fm.temporaryDirectory.appendingPathComponent("renplay-save-import-\(UUID().uuidString)")
             defer { try? fm.removeItem(at: tempDir) }

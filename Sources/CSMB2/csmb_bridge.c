@@ -27,7 +27,7 @@
 #define CSMB_BLOCK_SIZE (512u * 1024u)
 #define CSMB_BLOCK_CACHE_SLOTS 64u
 #define CSMB_SMALL_CACHE_THRESHOLD (1024u * 1024u)
-#define CSMB_TIMEOUT_SEC 15
+#define CSMB_TIMEOUT_SEC 10
 
 static void csmb_set_error(char *err_buf, size_t err_len, const char *msg) {
     if (!err_buf || err_len == 0) {
@@ -38,6 +38,78 @@ static void csmb_set_error(char *err_buf, size_t err_len, const char *msg) {
         return;
     }
     snprintf(err_buf, err_len, "%s", msg);
+}
+
+static void csmb_format_smb_error(
+    struct smb2_context *smb2,
+    int rc,
+    const char *path_or_share,
+    char *err_buf,
+    size_t err_len
+) {
+    if (!err_buf || err_len == 0) {
+        return;
+    }
+    uint32_t nterr = smb2 ? (uint32_t)smb2_get_nterror(smb2) : 0u;
+    const char *label = (path_or_share && path_or_share[0] != '\0') ? path_or_share : NULL;
+
+    if (nterr == 0xC00000CCu) { // STATUS_BAD_NETWORK_NAME
+        if (label) {
+            snprintf(err_buf, err_len, "SMB share '%s' not found on server (the share or drive may be disconnected).", label);
+        } else {
+            snprintf(err_buf, err_len, "SMB share not found on server (the share or drive may be disconnected).");
+        }
+        return;
+    }
+    if (nterr == 0xC000006Du || nterr == 0xC000006Eu) { // STATUS_LOGON_FAILURE / ACCOUNT_RESTRICTION
+        snprintf(err_buf, err_len, "SMB authentication failed. Check username, password, or guest access.");
+        return;
+    }
+    if (nterr == 0xC0000022u || rc == -EACCES) { // STATUS_ACCESS_DENIED
+        if (label) {
+            snprintf(err_buf, err_len, "Access denied on SMB share for '%s'.", label);
+        } else {
+            snprintf(err_buf, err_len, "Access denied on SMB share.");
+        }
+        return;
+    }
+    if (nterr == 0xC0000103u || rc == -ENOTDIR) { // STATUS_NOT_A_DIRECTORY
+        if (label) {
+            snprintf(err_buf, err_len, "Remote path '%s' is not a directory.", label);
+        } else {
+            snprintf(err_buf, err_len, "Remote path is not a directory.");
+        }
+        return;
+    }
+    if (nterr == 0xC0000034u || nterr == 0xC000003Au || rc == -ENOENT) { // OBJECT/PATH_NAME_NOT_FOUND
+        if (label) {
+            snprintf(err_buf, err_len, "Remote path '%s' not found on SMB share.", label);
+        } else {
+            snprintf(err_buf, err_len, "Remote path not found on SMB share.");
+        }
+        return;
+    }
+    if (rc == -ETIMEDOUT) {
+        snprintf(err_buf, err_len, "Connection to SMB server timed out. Check that the PC/NAS is awake and on the same network.");
+        return;
+    }
+    if (rc == -ECONNREFUSED) {
+        snprintf(err_buf, err_len, "SMB server refused the connection. Check that file sharing is enabled and the port is correct.");
+        return;
+    }
+    if (rc == -EHOSTUNREACH || rc == -ENETUNREACH || rc == -EHOSTDOWN) {
+        snprintf(err_buf, err_len, "SMB server is unreachable on the current network.");
+        return;
+    }
+
+    const char *msg = smb2 ? smb2_get_error(smb2) : NULL;
+    if (msg && msg[0] != '\0') {
+        snprintf(err_buf, err_len, "%s", msg);
+    } else if (rc < 0) {
+        snprintf(err_buf, err_len, "%s", strerror(-rc));
+    } else {
+        snprintf(err_buf, err_len, "SMB operation failed.");
+    }
 }
 
 static char *csmb_strdup_safe(const char *s) {
@@ -168,8 +240,7 @@ static int csmb_connect_attempt(
 
     int rc = smb2_connect_share(smb2, server_spec, share, user ? user : "");
     if (rc < 0) {
-        const char *msg = smb2_get_error(smb2);
-        csmb_set_error(err_buf, err_len, (msg && msg[0]) ? msg : strerror(-rc));
+        csmb_format_smb_error(smb2, rc, share, err_buf, err_len);
         smb2_destroy_context(smb2);
         return rc;
     }
@@ -440,7 +511,7 @@ int csmb_conn_list_dir(
 
     struct smb2dir *dir = smb2_opendir(conn->smb2, norm);
     if (!dir) {
-        csmb_set_error(err_buf, err_len, smb2_get_error(conn->smb2));
+        csmb_format_smb_error(conn->smb2, -ENOENT, norm, err_buf, err_len);
         return -EIO;
     }
 
@@ -515,7 +586,7 @@ int csmb_conn_stat(
     memset(&st, 0, sizeof(st));
     int rc = smb2_stat(conn->smb2, norm, &st);
     if (rc < 0) {
-        csmb_set_error(err_buf, err_len, smb2_get_error(conn->smb2));
+        csmb_format_smb_error(conn->smb2, rc, norm, err_buf, err_len);
         return rc;
     }
     if (out_size) *out_size = st.smb2_size;
@@ -785,6 +856,34 @@ int csmb_mount_configure(
         pthread_mutex_unlock(&g_mount_lock);
         return rc;
     }
+
+    // Confirm the configured game directory exists and is readable before activating the mount.
+    if (norm_base[0] != '\0') {
+        struct smb2_stat_64 st;
+        memset(&st, 0, sizeof(st));
+        int stat_rc = smb2_stat(g_mount.smb2, norm_base, &st);
+        if (stat_rc < 0) {
+            csmb_format_smb_error(g_mount.smb2, stat_rc, norm_base, err_buf, err_len);
+            csmb_mount_reset_locked();
+            pthread_mutex_unlock(&g_mount_lock);
+            return stat_rc == -ENOENT ? -ENOENT : stat_rc;
+        }
+        if (st.smb2_type != SMB2_TYPE_DIRECTORY) {
+            csmb_set_error(err_buf, err_len, "Remote game path is not a directory.");
+            csmb_mount_reset_locked();
+            pthread_mutex_unlock(&g_mount_lock);
+            return -ENOTDIR;
+        }
+    }
+
+    struct smb2dir *dir = smb2_opendir(g_mount.smb2, norm_base);
+    if (!dir) {
+        csmb_format_smb_error(g_mount.smb2, -ENOENT, norm_base[0] ? norm_base : share, err_buf, err_len);
+        csmb_mount_reset_locked();
+        pthread_mutex_unlock(&g_mount_lock);
+        return -ENOENT;
+    }
+    smb2_closedir(g_mount.smb2, dir);
 
     g_mount.active = 1;
     pthread_mutex_unlock(&g_mount_lock);

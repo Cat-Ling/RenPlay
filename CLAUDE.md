@@ -12,9 +12,9 @@ xtool dev build --ipa -c release
 
 ## Key References
 
-- Architecture and engine launch bridge: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- Touch gestures, virtual mouse, keyboard, and overlay HUD: [docs/INPUT_AND_OVERLAY.md](docs/INPUT_AND_OVERLAY.md)
-- Sandbox storage, saves, SMB streaming, and screenshots: [docs/STORAGE_SAVES_AND_SMB.md](docs/STORAGE_SAVES_AND_SMB.md)
+- Architecture, engine launch bridge, and artwork validation: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Touch gestures, Virtual Mouse, keyboard, and In-Game Overlay: [docs/INPUT_AND_OVERLAY.md](docs/INPUT_AND_OVERLAY.md)
+- Sandbox storage, Kept Saves, SMB streaming, and screenshots: [docs/STORAGE_SAVES_AND_SMB.md](docs/STORAGE_SAVES_AND_SMB.md)
 - Build and CI workflows: [BUILDING.md](BUILDING.md)
 - In-app user troubleshooting guide for AI assistants: [Resources/Give-to-AI-with-logs.txt](Resources/Give-to-AI-with-logs.txt)
 

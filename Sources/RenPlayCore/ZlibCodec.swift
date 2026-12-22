@@ -37,6 +37,24 @@ public enum ZlibCodec {
         return Data(bytes: outPtr, count: outLen)
     }
 
+    public static func inflate(_ data: Data, rawDeflate: Bool, maxOutputBytes: Int) throws -> Data {
+        guard maxOutputBytes > 0 else {
+            throw ZlibError.inflateFailed(-5)
+        }
+        var outPtr: UnsafeMutablePointer<UInt8>?
+        var outLen: Int = 0
+        let rc = data.withUnsafeBytes { rawBuf -> Int32 in
+            let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress
+            return czlib_inflate_bounded(ptr, data.count, rawDeflate ? 1 : 0, maxOutputBytes, &outPtr, &outLen)
+        }
+        guard rc == 0, let outPtr else {
+            if let outPtr { czlib_free(outPtr) }
+            throw ZlibError.inflateFailed(rc)
+        }
+        defer { czlib_free(outPtr) }
+        return Data(bytes: outPtr, count: outLen)
+    }
+
     public static func gunzip(_ data: Data) throws -> Data {
         var outPtr: UnsafeMutablePointer<UInt8>?
         var outLen: Int = 0

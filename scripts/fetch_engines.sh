@@ -53,6 +53,11 @@ done
 
 cp "$TMP_DIR/engines-manifest.json" "$ENG_DIR/engines-manifest.json"
 
+if [ -f "$TMP_DIR/TheQuestionDemo.zip" ]; then
+    cp "$TMP_DIR/TheQuestionDemo.zip" "$ROOT_DIR/BundleResources/TheQuestionDemo.zip"
+    echo "Installed demo pack: BundleResources/TheQuestionDemo.zip"
+fi
+
 echo "Installed frameworks:"
 ls -1 "$FW_DIR"
 echo "Installed engine archives:"

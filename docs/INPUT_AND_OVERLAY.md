@@ -1,23 +1,25 @@
-# Input, Gestures, Keyboard, and Overlay HUD
+# Input, Gestures, Keyboard, and In-Game Overlay
 
-Gameplay input combines direct touch on the SDL surface, an optional virtual trackpad cursor, multi-finger gesture shortcuts, a native UIKit text bridge, and a passthrough overlay window.
+Gameplay input combines direct touch on the SDL surface, an optional Virtual Mouse trackpad cursor, multi-finger gesture shortcuts, a native UIKit text bridge, and a passthrough In-Game Overlay window.
 
-## 1. Passthrough Overlay HUD (`GameOverlayHUD.swift`)
+## 1. Passthrough In-Game Overlay (`GameOverlayHUD.swift`)
 
 - `GameOverlayWindow` sits above the SDL window (`windowLevel = .statusBar + 10`) with `canBecomeKey == false` so it never steals key-window focus from `SDL_uikitwindow`.
 - `hitTest(_:with:)` delegates to `GameOverlayViewController.hitTestableView(at:with:)`, returning `nil` outside visible buttons/panels/trackpad so gameplay touches pass straight through to SDL.
-- **Quick Bar**: Hidden by default (`AppSettings.showQuickBar = false`) and toggleable by long-pressing the floating HUD button (0.45s `UILongPressGestureRecognizer`) or from Overlay Settings. Quick actions cover Rollback, Skip, Keyboard toggle, and HUD panels (`Variants`, `Gallery`, `Progress`, `Variables`, `Overlay Settings`, `Touch Gestures`, `Tools`, `Logs`, `Exit`).
+- **Quick Bar**: Hidden by default (`AppSettings.showQuickBar = false`) and toggleable by long-pressing the Overlay button (`0.42s` `UILongPressGestureRecognizer`) or from Overlay Settings. It contains 4 quick actions: **Rollback** (tap for single step, long-press `0.28s` for continuous rollback), **Keyboard**, **Toggle Skip**, and **Quick Save**.
+- **Expanded Overlay**: Shows the 2x2 tool cluster (**Device Variants**, **Gallery Unlocker**, **Dialogue Progress**, **Variable Editor**), the volume slider, the **Virtual Mouse** toggle, and the bottom dock (**Exit Game**, **Overlay Settings**, **Display & Actions**, **Reload Script**).
 - **Two Persistence Scopes**:
-  - `Overlay Settings` and `Touch Gestures` persist immediately via `onPersistSettings` / `onPersistGestures` to `settings.json` and `renplay_configure_gestures`.
-  - `Session Overrides` (e.g. `Transparent Textbox`, `Device Variants`, `Unlock Gallery`) send JSON RPC commands over `renplay_enqueue_rpc` for the active session without modifying saved per-game defaults.
+  - **Overlay Settings** and **Touch Gestures** persist immediately via `onPersistSettings` / `onPersistGestures` to `settings.json` and `renplay_configure_gestures`.
+  - **Session Overrides** (e.g. `Transparent Textbox`, `Device Variants`, `Gallery Unlocker`) send JSON RPC commands over `renplay_enqueue_rpc` for the active session without modifying saved per-game defaults.
 
 ## 2. Virtual Mouse Mode
 
 Toggling **Virtual Mouse** opens a transparent trackpad layer inside `GameOverlayViewController` plus a `16x22` `CAShapeLayer` vector pointer arrow:
 
 - Dragging translates deltas scaled by `mouseSpeed` (`AppSettings.virtualMouseSpeed`) into normalized `(0..1)` coordinates and queues `MOUSEMOTION` events via `renplay_send_virtual_mouse`.
-- Single-tap posts left-click (`button=1`), two-finger tap posts right-click (`button=3`), and dedicated Left/Right pill buttons support explicit clicks (useful for hover-sensitive UI menus).
+- Single-tap posts left-click (`button=1`) and two-finger tap posts right-click (`button=3`) on the trackpad.
 - Inside `99renplay_overrides.rpy`, posted pygame events are stamped `renplay_virtual=True` and converted from normalized coordinates into `renpy.get_physical_size()` pixels.
+- Consecutive move events are coalesced in `RenPlayBridge.m`, `pygame.mouse.get_pos()` is synced to the virtual pointer while active (preventing hover/tooltip flicker on redraws and `first_pass` focus checks), and the override clears when Virtual Mouse is disabled or direct touch resumes.
 
 ## 3. Multi-Touch Gesture System
 
@@ -36,5 +38,5 @@ Gesture bindings live in `GestureProfile` ([Models.swift](../Sources/RenPlayCore
 ## 4. Native iOS Keyboard Bridge
 
 - `99renplay_overrides.rpy` binds `pygame.key.start_text_input`, `stop_text_input`, `is_screen_keyboard_shown`, and `text_input_active` to `renplay_bridge_*` C exports, and wraps `renpy.display.behavior.Input.render`/`.event` (unless Safe Mode is active) so tapping an editable Ren'Py `Input` field reopens the keyboard if the user dismissed it.
-- `RenPlayHiddenTextField` uses a zero-width-space sentinel (`\u{200B}`) to detect Backspace even on an empty buffer, forwards UTF-8 text as `T:<text>` (`TEXTINPUT` or key chords when modifiers are latched), and attaches an accessory toolbar with `Esc`, latching `Ctrl`/`Alt`, `Enter`, and `Close`.
+- `RenPlayKeyboardField` uses a zero-width-space sentinel (`\u{200B}`) to detect Backspace even on an empty buffer, forwards UTF-8 text as `T:<text>` (`TEXTINPUT` or key chords when modifiers are latched), and attaches an accessory toolbar with `Esc`, latching `Ctrl`/`Alt`, `Enter`, and `Close`.
 - Keyboard visibility changes execute via `CFRunLoopPerformBlock(..., kCFRunLoopCommonModes)` so presentation works reliably during SDL's nested runloop.

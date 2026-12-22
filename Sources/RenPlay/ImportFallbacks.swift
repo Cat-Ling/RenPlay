@@ -165,6 +165,7 @@ struct WiFiTransferJob: Identifiable, Sendable, Codable, Equatable {
     enum Phase: String, Sendable, Codable {
         case receiving
         case importing
+        case needsPassword
         case completed
         case failed
     }
@@ -276,15 +277,16 @@ final class LocalWiFiUploadServer {
 
     var isRunning: Bool { serverURLString != nil }
     var hasActiveTransfers: Bool {
-        jobs.contains { $0.phase == .receiving || $0.phase == .importing }
+        jobs.contains { $0.phase == .receiving || $0.phase == .importing || $0.phase == .needsPassword }
     }
 
     private let socketHolder = UploadSocketHolder()
     private var stopWhenIdle = false
-    private var onImportUpload: ((URL, @escaping @Sendable (Double, String) -> Void) async -> Result<GameEntry, Error>)?
+    private var stagedPasswordFiles: [String: URL] = [:]
+    private var onImportUpload: ((URL, String?, @escaping @Sendable (Double, String) -> Void) async -> Result<GameEntry, Error>)?
 
     func handleSheetOpened(
-        onImportUpload: @escaping (URL, @escaping @Sendable (Double, String) -> Void) async -> Result<GameEntry, Error>
+        onImportUpload: @escaping (URL, String?, @escaping @Sendable (Double, String) -> Void) async -> Result<GameEntry, Error>
     ) {
         self.onImportUpload = onImportUpload
         stopWhenIdle = false
@@ -310,12 +312,36 @@ final class LocalWiFiUploadServer {
         stopWhenIdle = false
         socketHolder.forceStopAll()
         serverURLString = nil
-        for idx in jobs.indices where jobs[idx].phase == .receiving {
+        for (_, url) in stagedPasswordFiles {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+        }
+        stagedPasswordFiles.removeAll()
+        for idx in jobs.indices where jobs[idx].phase == .receiving || jobs[idx].phase == .needsPassword {
             jobs[idx].phase = .failed
             jobs[idx].message = "Transfer cancelled"
         }
         statusText = "Transfer cancelled"
         syncStatusSnapshot()
+    }
+
+    func unlockJob(id: String, password: String) {
+        guard let tempURL = stagedPasswordFiles[id] else { return }
+        Task { @MainActor in
+            await handleUploadedFile(id: id, tempURL: tempURL, password: password)
+        }
+    }
+
+    func cancelPasswordJob(id: String) {
+        if let tempURL = stagedPasswordFiles.removeValue(forKey: id) {
+            try? FileManager.default.removeItem(at: tempURL.deletingLastPathComponent())
+        }
+        if let idx = jobs.firstIndex(where: { $0.id == id }) {
+            jobs[idx].phase = .failed
+            jobs[idx].message = "Cancelled"
+        }
+        statusText = hasActiveTransfers ? statusText : "Waiting for files"
+        syncStatusSnapshot()
+        checkStopIfIdle()
     }
 
     private func checkStopIfIdle() {
@@ -326,7 +352,7 @@ final class LocalWiFiUploadServer {
     }
 
     func start(
-        onImportUpload: @escaping (URL, @escaping @Sendable (Double, String) -> Void) async -> Result<GameEntry, Error>
+        onImportUpload: @escaping (URL, String?, @escaping @Sendable (Double, String) -> Void) async -> Result<GameEntry, Error>
     ) {
         stop()
         self.onImportUpload = onImportUpload
@@ -417,13 +443,23 @@ final class LocalWiFiUploadServer {
                                 weakRef.server?.recordFailure(id: jobID, message: reason)
                             }
                         },
-                        onComplete: { jobID, uploadedURL in
+                        onComplete: { jobID, uploadedURL, initialPassword in
                             Task { @MainActor in
                                 if let server = weakRef.server {
-                                    await server.handleUploadedFile(id: jobID, tempURL: uploadedURL)
+                                    await server.handleUploadedFile(id: jobID, tempURL: uploadedURL, password: initialPassword)
                                 } else {
                                     try? FileManager.default.removeItem(at: uploadedURL.deletingLastPathComponent())
                                 }
+                            }
+                        },
+                        onUnlock: { jobID, password in
+                            Task { @MainActor in
+                                weakRef.server?.unlockJob(id: jobID, password: password)
+                            }
+                        },
+                        onCancelJob: { jobID in
+                            Task { @MainActor in
+                                weakRef.server?.cancelPasswordJob(id: jobID)
                             }
                         }
                     )
@@ -435,6 +471,10 @@ final class LocalWiFiUploadServer {
     func stop() {
         socketHolder.stop()
         serverURLString = nil
+        for (_, url) in stagedPasswordFiles {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+        }
+        stagedPasswordFiles.removeAll()
     }
 
     private func recordReceiveStart(id: String, filename: String, totalBytes: Int64) {
@@ -469,9 +509,13 @@ final class LocalWiFiUploadServer {
         checkStopIfIdle()
     }
 
-    private func handleUploadedFile(id: String, tempURL: URL) async {
+    private func handleUploadedFile(id: String, tempURL: URL, password: String? = nil) async {
+        var keepTempForPassword = false
         defer {
-            try? FileManager.default.removeItem(at: tempURL.deletingLastPathComponent())
+            if !keepTempForPassword {
+                stagedPasswordFiles.removeValue(forKey: id)
+                try? FileManager.default.removeItem(at: tempURL.deletingLastPathComponent())
+            }
         }
         if let idx = jobs.firstIndex(where: { $0.id == id }) {
             jobs[idx].phase = .importing
@@ -487,7 +531,7 @@ final class LocalWiFiUploadServer {
             return
         }
         let weakRef = WeakUploadServerRef(self)
-        let result = await onImportUpload(tempURL) { frac, msg in
+        let result = await onImportUpload(tempURL, password) { frac, msg in
             Task { @MainActor in
                 guard let server = weakRef.server,
                       let idx = server.jobs.firstIndex(where: { $0.id == id }) else { return }
@@ -508,9 +552,20 @@ final class LocalWiFiUploadServer {
                 jobs[idx].message = "Added to Library"
                 statusText = "Added \(entry.displayName)"
             case .failure(let error):
-                jobs[idx].phase = .failed
-                jobs[idx].message = error.localizedDescription
-                statusText = "Import failed"
+                if let archiveErr = error as? ArchiveError,
+                   archiveErr == .encryptedArchive || archiveErr == .wrongArchivePassword {
+                    keepTempForPassword = true
+                    stagedPasswordFiles[id] = tempURL
+                    jobs[idx].phase = .needsPassword
+                    jobs[idx].message = archiveErr == .wrongArchivePassword
+                        ? "Incorrect password — try again"
+                        : "Password required to extract archive"
+                    statusText = "Password required"
+                } else {
+                    jobs[idx].phase = .failed
+                    jobs[idx].message = error.localizedDescription
+                    statusText = "Import failed"
+                }
             }
         }
         syncStatusSnapshot()
@@ -556,7 +611,9 @@ final class LocalWiFiUploadServer {
         onReceiveStart: @escaping @Sendable (String, String, Int64) -> Void,
         onReceiveProgress: @escaping @Sendable (String, Int64, Int64) -> Void,
         onReceiveFailed: @escaping @Sendable (String, String) -> Void,
-        onComplete: @escaping @Sendable (String, URL) -> Void
+        onComplete: @escaping @Sendable (String, URL, String?) -> Void,
+        onUnlock: @escaping @Sendable (String, String) -> Void,
+        onCancelJob: @escaping @Sendable (String) -> Void
     ) {
         defer {
             socketHolder.unregisterClient(fd)
@@ -602,18 +659,64 @@ final class LocalWiFiUploadServer {
             return
         }
 
+        if method == "POST" {
+            let pathAndQuery = rawTarget.components(separatedBy: "?")
+            let pathOnly = pathAndQuery.first ?? rawTarget
+            let queryStr = pathAndQuery.dropFirst().first ?? ""
+            guard let jobID = extractQueryParam(name: "id", from: queryStr) else {
+                sendHTTP(fd, status: "400 Bad Request", contentType: "application/json", body: Data("{\"error\":\"missing id\"}".utf8))
+                return
+            }
+
+            if pathOnly == "/unlock" {
+                var bodyLength = 0
+                for line in lines.dropFirst() {
+                    if let colon = line.firstIndex(of: ":") {
+                        let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                        if key == "content-length" {
+                            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                            bodyLength = max(0, min(4096, Int(val) ?? 0))
+                        }
+                    }
+                }
+                var bodyData = Data(headerData[headerEndRange.upperBound...])
+                while bodyData.count < bodyLength {
+                    let want = min(chunk.count, bodyLength - bodyData.count)
+                    let n = Darwin.recv(fd, &chunk, want, 0)
+                    if n <= 0 { break }
+                    bodyData.append(contentsOf: chunk[..<n])
+                }
+                let pw = String(decoding: bodyData.prefix(bodyLength), as: UTF8.self)
+                onUnlock(jobID, pw)
+                sendHTTP(fd, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8))
+                return
+            }
+
+            if pathOnly == "/cancel-job" {
+                onCancelJob(jobID)
+                sendHTTP(fd, status: "200 OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8))
+                return
+            }
+        }
+
         guard method == "PUT", rawTarget.hasPrefix("/upload/") else {
             sendHTTP(fd, status: "404 Not Found", contentType: "text/plain", body: Data("Not Found".utf8))
             return
         }
 
         var contentLength: Int64 = -1
+        var initialPassword: String?
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 if key == "content-length" {
-                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                     contentLength = Int64(val) ?? -1
+                } else if key == "x-archive-password", !val.isEmpty {
+                    let decoded = val.removingPercentEncoding ?? val
+                    if !decoded.isEmpty {
+                        initialPassword = decoded
+                    }
                 }
             }
         }
@@ -672,7 +775,7 @@ final class LocalWiFiUploadServer {
 
             let okBody = (try? JSONEncoder().encode(["id": jobID])) ?? Data("{\"ok\":true}".utf8)
             sendHTTP(fd, status: "200 OK", contentType: "application/json", body: okBody)
-            onComplete(jobID, destURL)
+            onComplete(jobID, destURL, initialPassword)
         } catch {
             try? FileManager.default.removeItem(at: stageDir)
             onReceiveFailed(jobID, error.localizedDescription)
@@ -776,6 +879,11 @@ final class LocalWiFiUploadServer {
         .pill.ok { background: rgba(48,209,88,.18); color: #30d158; }
         .pill.err { background: rgba(255,69,58,.18); color: #ff453a; }
         .pill.work { background: rgba(10,132,255,.18); color: #409cff; }
+        .pill.warn { background: rgba(255,159,10,.2); color: #ff9f0a; }
+        .pw-input { width: 100%; max-width: 300px; box-sizing: border-box; margin: 12px auto 0; display: block; padding: 8px 12px; border-radius: 8px; border: 1px solid #333746; background: #0f1117; color: #f5f5f7; font-size: 13px; }
+        .unlock-row { display: flex; gap: 8px; margin-top: 10px; }
+        .unlock-row input { flex: 1; padding: 7px 10px; border-radius: 8px; border: 1px solid #333746; background: #0f1117; color: #f5f5f7; font-size: 13px; }
+        .unlock-row button { padding: 7px 12px; font-size: 13px; border-radius: 8px; }
         progress { width: 100%; height: 6px; margin-top: 10px; border-radius: 999px; overflow: hidden; accent-color: #0a84ff; }
         .sub { margin-top: 6px; font-size: 12px; color: #9a9aa6; }
       </style>
@@ -786,6 +894,7 @@ final class LocalWiFiUploadServer {
       <div id="drop" class="drop">
         <div>Drop game archives here or choose files</div>
         <input id="file" type="file" multiple hidden>
+        <input id="pw" class="pw-input" type="password" placeholder="Archive password (optional)">
         <div class="actions">
           <button id="pick" type="button" class="secondary">Choose Files</button>
           <button id="btn" type="button">Upload</button>
@@ -794,12 +903,14 @@ final class LocalWiFiUploadServer {
       <div id="jobs"></div>
       <script>
         const fileEl = document.getElementById('file');
+        const pwEl = document.getElementById('pw');
         const pickBtn = document.getElementById('pick');
         const btn = document.getElementById('btn');
         const drop = document.getElementById('drop');
         const jobsEl = document.getElementById('jobs');
         let pendingFiles = [];
         let pollTimer = null;
+        const draftPasswords = {};
 
         pickBtn.onclick = () => fileEl.click();
         fileEl.onchange = () => { pendingFiles = Array.from(fileEl.files || []); btn.textContent = pendingFiles.length ? 'Upload (' + pendingFiles.length + ')' : 'Upload'; };
@@ -818,23 +929,49 @@ final class LocalWiFiUploadServer {
           return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
         }
 
+        window.rpSavePw = (id, val) => { draftPasswords[id] = val; };
+
+        window.rpUnlock = async (id) => {
+          const pw = draftPasswords[id] || '';
+          const input = document.getElementById('pw-' + id);
+          if (input) input.blur();
+          delete draftPasswords[id];
+          await fetch('/unlock?id=' + encodeURIComponent(id), { method: 'POST', body: pw });
+          ensurePolling();
+          refreshStatus();
+        };
+
+        window.rpCancelJob = async (id) => {
+          delete draftPasswords[id];
+          await fetch('/cancel-job?id=' + encodeURIComponent(id), { method: 'POST' });
+          refreshStatus();
+        };
+
         async function refreshStatus() {
           try {
             const res = await fetch('/status', { cache: 'no-store' });
             if (!res.ok) return;
             const data = await res.json();
             const list = data.jobs || [];
-            jobsEl.innerHTML = list.map(j => {
-              const pct = Math.round((j.progress || 0) * 100);
-              let cls = 'work';
-              let badge = (j.phase === 'importing' ? 'Importing ' : 'Uploading ') + pct + '%';
-              if (j.phase === 'completed') { cls = 'ok'; badge = 'Added'; }
-              if (j.phase === 'failed') { cls = 'err'; badge = 'Failed'; }
-              const title = j.gameTitle ? j.gameTitle + (j.engineVersion ? ' • v' + j.engineVersion : '') : j.message;
-              const bar = (j.phase === 'receiving' || j.phase === 'importing') ? '<progress max="100" value="' + pct + '"></progress>' : '';
-              return '<div class="job"><div class="row"><div class="name">' + esc(j.filename) + '</div><div class="pill ' + cls + '">' + esc(badge) + '</div></div>' + bar + '<div class="sub">' + fmtBytes(j.totalBytes) + ' • ' + esc(title) + '</div></div>';
-            }).join('');
-            const active = list.some(j => j.phase === 'receiving' || j.phase === 'importing');
+            const activePwId = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.jobPw : null;
+            const activeStillNeedsPw = activePwId && list.some(j => j.id === activePwId && j.phase === 'needsPassword');
+            if (!activeStillNeedsPw) {
+              jobsEl.innerHTML = list.map(j => {
+                const pct = Math.round((j.progress || 0) * 100);
+                let cls = 'work';
+                let badge = (j.phase === 'importing' ? 'Importing ' : 'Uploading ') + pct + '%';
+                if (j.phase === 'completed') { cls = 'ok'; badge = 'Added'; }
+                if (j.phase === 'failed') { cls = 'err'; badge = 'Failed'; }
+                if (j.phase === 'needsPassword') { cls = 'warn'; badge = 'Password Required'; }
+                const title = j.gameTitle ? j.gameTitle + (j.engineVersion ? ' • v' + j.engineVersion : '') : j.message;
+                const bar = (j.phase === 'receiving' || j.phase === 'importing') ? '<progress max="100" value="' + pct + '"></progress>' : '';
+                const unlockUI = j.phase === 'needsPassword'
+                  ? '<div class="unlock-row"><input id="pw-' + esc(j.id) + '" data-job-pw="' + esc(j.id) + '" type="password" placeholder="Enter archive password" value="' + esc(draftPasswords[j.id] || '') + '" oninput="rpSavePw(\'' + esc(j.id) + '\', this.value)"><button type="button" onclick="rpUnlock(\'' + esc(j.id) + '\')">Unlock</button><button type="button" class="secondary" onclick="rpCancelJob(\'' + esc(j.id) + '\')">Cancel</button></div>'
+                  : '';
+                return '<div class="job"><div class="row"><div class="name">' + esc(j.filename) + '</div><div class="pill ' + cls + '">' + esc(badge) + '</div></div>' + bar + unlockUI + '<div class="sub">' + fmtBytes(j.totalBytes) + ' • ' + esc(title) + '</div></div>';
+              }).join('');
+            }
+            const active = list.some(j => j.phase === 'receiving' || j.phase === 'importing' || j.phase === 'needsPassword');
             if (!active && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
           } catch (_) {}
         }
@@ -847,11 +984,13 @@ final class LocalWiFiUploadServer {
           if (!pendingFiles.length) { fileEl.click(); return; }
           btn.disabled = true;
           ensurePolling();
+          const upPw = pwEl.value || '';
           for (const f of pendingFiles) {
             const id = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
             await new Promise((resolve) => {
               const xhr = new XMLHttpRequest();
               xhr.open('PUT', '/upload/' + encodeURIComponent(f.name) + '?id=' + encodeURIComponent(id));
+              if (upPw) { xhr.setRequestHeader('X-Archive-Password', encodeURIComponent(upPw)); }
               xhr.onload = () => { refreshStatus(); resolve(); };
               xhr.onerror = () => { refreshStatus(); resolve(); };
               xhr.send(f);
@@ -859,6 +998,7 @@ final class LocalWiFiUploadServer {
           }
           pendingFiles = [];
           fileEl.value = '';
+          pwEl.value = '';
           btn.textContent = 'Upload';
           btn.disabled = false;
           refreshStatus();
@@ -874,6 +1014,8 @@ struct WiFiUploadSheetView: View {
     @Bindable var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var copiedAddress = false
+    @State private var unlockTargetJob: WiFiTransferJob?
+    @State private var unlockPassword = ""
 
     private var server: LocalWiFiUploadServer { appState.wifiServer }
 
@@ -936,7 +1078,22 @@ struct WiFiUploadSheetView: View {
                                         .lineLimit(1)
                                 }
                                 .font(.caption)
-                                .foregroundStyle(job.phase == .failed ? .red : .secondary)
+                                .foregroundStyle(job.phase == .failed ? .red : (job.phase == .needsPassword ? .orange : .secondary))
+                                if job.phase == .needsPassword {
+                                    HStack(spacing: 10) {
+                                        Button("Unlock") {
+                                            unlockPassword = ""
+                                            unlockTargetJob = job
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        Button("Cancel", role: .destructive) {
+                                            server.cancelPasswordJob(id: job.id)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                }
                             }
                             .padding(.vertical, 2)
                         }
@@ -959,12 +1116,36 @@ struct WiFiUploadSheetView: View {
                 }
             }
             .onAppear {
-                server.handleSheetOpened { tempURL, progress in
-                    await appState.importUploadedArchive(at: tempURL, progress: progress)
+                server.handleSheetOpened { tempURL, password, progress in
+                    await appState.importUploadedArchive(at: tempURL, password: password, progress: progress)
                 }
             }
             .onDisappear {
                 server.handleSheetClosed()
+            }
+            .alert(
+                "Password Required",
+                isPresented: Binding(
+                    get: { unlockTargetJob != nil },
+                    set: { if !$0 { unlockTargetJob = nil; unlockPassword = "" } }
+                ),
+                presenting: unlockTargetJob
+            ) { job in
+                SecureField("Archive password", text: $unlockPassword)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Unlock & Import") {
+                    let pw = unlockPassword
+                    unlockPassword = ""
+                    unlockTargetJob = nil
+                    server.unlockJob(id: job.id, password: pw)
+                }
+                Button("Cancel", role: .cancel) {
+                    unlockPassword = ""
+                    unlockTargetJob = nil
+                }
+            } message: { job in
+                Text("Enter the password to extract '\(job.filename)'.")
             }
         }
     }
@@ -980,6 +1161,10 @@ struct WiFiUploadSheetView: View {
             Text("Importing \(Int(job.progress * 100))%")
                 .font(.caption2.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.blue)
+        case .needsPassword:
+            Label("Password", systemImage: "lock.fill")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.orange)
         case .completed:
             Label("Added", systemImage: "checkmark.circle.fill")
                 .font(.caption2.weight(.semibold))
@@ -1049,6 +1234,7 @@ struct ArtworkPhotoPicker: View {
     let hasCustomImage: Bool
     let onSelectData: (Data) -> Void
     let onReset: () -> Void
+    var onError: ((String) -> Void)? = nil
 
     @State private var selectedItem: PhotosPickerItem?
 
@@ -1060,8 +1246,14 @@ struct ArtworkPhotoPicker: View {
             .onChange(of: selectedItem) { _, item in
                 guard let item else { return }
                 Task {
-                    if let data = try? await item.loadTransferable(type: Data.self) {
-                        onSelectData(data)
+                    do {
+                        if let data = try await item.loadTransferable(type: Data.self) {
+                            onSelectData(data)
+                        } else {
+                            onError?("Could not read image data from the selected photo.")
+                        }
+                    } catch {
+                        onError?("Could not load selected photo: \(error.localizedDescription)")
                     }
                     selectedItem = nil
                 }

@@ -31,7 +31,7 @@ How to reply:
 
 Check the shared files first:
 - Confirm the shared *-settings.txt matches the game they are asking about
-  and check which Resolved Engine was used (e.g. 8.6.1 SDL3 vs 8.5.3 SDL2
+  and check which Resolved Engine was used (e.g. 8.6.2 SDL3 vs 8.5.3 SDL2
   vs 7.8.7 Py2.7).
 - If logs show a clear RenPlay app/runtime bug (or 3 setting tries failed),
   stop guessing settings and provide the RENPLAY HANDOFF block from
@@ -48,32 +48,35 @@ Check the shared files first:
      Enable Console, Use Less Memory, Less Screen Updates, Force Rollback,
      Force Skip, Skip Unseen Text, Transparent Textboxes, Allow Network
      Access, Compatibility Patches, Override Device Variant, Volume).
-   - Overlay opacity, Quick Bar, FPS badge, Virtual Mouse speed, Screenshot
-     destination (Documents Folder / Photos App / Both), Touch Gestures,
-     and auto-backups kept (0-20).
+   - Overlay opacity, Quick Bar, FPS Counter, Virtual Mouse speed,
+     Screenshot destination (Documents Folder / Photos App / Documents &
+     Photos), Touch Gestures, and auto-backups kept (default 3, 0-10;
+     skips unchanged saves on launch and caps backups at 150 MB/game).
 2. Game Settings (Game Page > Settings gear):
    - Safe Mode, Engine picker (Auto or pinned version), Screen Rotation
      always apply per game.
    - Use Global Settings (on by default): when ON, the game reads the
-     Global Ren'Py Options above; turn OFF to override them for this game
-     only. Allow Network Access in Game Settings acts as an OR with
-     Global Allow Network.
-   - Safe Mode forces RENPY_LESS_MEMORY=1 and disables Multi-Touch
-     Gestures, Compatibility Patches, Dev Mode, Console, Force
-     Rollback/Skip, Variant overrides, and editable input reopen hook.
-3. In-Game Floating Overlay (tap floating dot button; long-press button to
-   toggle Quick Bar):
+     Global Ren'Py Options above (including Allow Network by Default);
+     turn OFF to override them for this game only.
+   - Safe Mode forces Use Less Memory (RENPY_LESS_MEMORY=1) and disables
+     Multi-Touch Gestures, Compatibility Patches, Developer Mode, Console,
+     Force Rollback, Force Skip, Skip Unseen Text, Transparent Textboxes,
+     Override Device Variant, editable input reopen hook, and Overlay
+     session overrides.
+3. In-Game Overlay (tap the Overlay button; long-press button to toggle
+   the Quick Bar):
    - Overlay Settings & Touch Gestures persist to settings.json right away.
    - Session Overrides (Transparent Textbox, Device Variants, Gallery
-     Unlocker, Console, Reload Script, Variables) apply immediately via
-     JSON RPC for this session only (not saved permanently to GameSettings).
+     Unlocker, Developer Console, Reload Script, Variable Editor) apply
+     immediately via JSON RPC for this session only (not saved permanently
+     to GameSettings).
 
 ==========================================================================
 3. BUNDLED ENGINES & RUNTIME MODEL
 ==========================================================================
 RenPlay runs natively on iOS/iPadOS 17+ with standard sideloading (NO JIT
 required). MetalANGLE translates OpenGL ES to Metal. Bundled engines:
-- 8.6.1 (framework renpy8_6_1): Python 3.12, SDL3
+- 8.6.2 (framework renpy8_6_2): Python 3.12, SDL3
 - 8.5.3 (framework renpy8_5_3): Python 3.12, SDL2
 - 8.4.1 (framework renpy8_4_1): Python 3.12, SDL2
 - 8.3.7 (framework renpy8_3_7): Python 3.9, SDL2
@@ -93,7 +96,7 @@ UI toggles; players never edit env vars directly:
 - RENPY_SAVE_DIRECTORY: save folder (per saveIdentifier, or game UUID).
   "tokens" / "backups" resolve to sibling _tokens / _backups directories.
 - RENPY_LOG_DIRECTORY: logs folder holding renplay_session.log.
-- RENPY_MULTIPERSISTENT: shared Documents/RenPlay/Saves/_Multipersistent.
+- RENPY_MULTIPERSISTENT: shared Documents/RenPlay/Saves/_multipersistent.
 - RENPY_PLATFORM: fixed to "ios-arm64".
 - RENPY_VARIANT: space-separated UI variants (default "tablet touch" on
   iPad, "phone touch" on iPhone, or custom Selected Variants).
@@ -126,21 +129,26 @@ UI toggles; players never edit env vars directly:
 - Python syntax / bytecode / Version mismatch error on launch:
   Check Detected Ren'Py Version in *-settings.txt vs Resolved Engine. Pin
   7.8.7 for Ren'Py 7 / Python 2 games; try 8.4.1 or 8.5.3 if an 8.x game
-  hits an SDL3 regression on 8.6.1.
+  hits an SDL3 regression on 8.6.2.
 - Script errors on Windows APIs (ctypes.windll, os.startfile, "\" paths):
   Turn ON Compatibility Patches (off in Safe Mode).
 - "Network access disabled by RenPlay" in traceback:
-  Game Page > Settings > Allow Network Access -> ON.
+  Turn ON Settings > Allow Network by Default, or turn OFF Use Global
+  Settings and enable Allow Network Access in Game Settings.
 - Cut-off buttons, tiny text, or wrong mobile/PC UI layout:
   Game Page > Settings > Screen Rotation -> try Landscape, or turn OFF
   Use Global Settings, enable Override Device Variant, and pick "pc" +
-  "large" (or use HUD > Variants live during a session).
+  "large" (or use In-Game Overlay > Device Variants live during a session).
 - Missing saves after deleting/re-importing or upgrading a game:
-  Game Page > Details > Save Folder (or Saves tab) to relink kept saves.
-  Note: internal _reload-1/_reload-2 mobile snapshots are excluded from
-  Resume/Save lists and cleared before launch so direct save loads work.
-- LAN (SMB) game fails after editing PC scripts:
-  Game Page > More > Sync Scripts to refresh the SMB script index.
+  Game Page > Details > Save Folder (or Saves tab > Kept Saves) to relink
+  kept saves. Note: internal _reload-1/_reload-2 mobile snapshots are
+  excluded from Resume/Save lists and cleared before launch so direct save
+  loads work.
+- SMB game fails to launch or share/drive is unreachable:
+  RenPlay checks SMB reachability before opening the game so it never drops
+  to a black screen, and keeps the game listing. Reconnect the PC/NAS or
+  shared drive and tap Retry, or use Edit SMB Source if the address/path
+  changed. After editing files on the share, tap Sync Scripts.
 - Accidental dialogue clicks while using 2- or 3-finger touch gestures:
   Safe Mode disables Multi-Touch Gestures completely; turn OFF Safe Mode
   to use gestures, or adjust Touch Gestures in Settings / HUD.
@@ -171,7 +179,7 @@ player one copyable block to post on GitHub Issues
 (https://github.com/Cat-Ling/RenPlay/issues) along with the scrubbed logs:
 
   RENPLAY HANDOFF
-  Game: <title>, Ren'Py <detected version>, storage <local/LAN>
+  Game: <title>, Ren'Py <detected version>, storage <local/SMB>
   Engine: <resolved engine + SDL2/SDL3>
   Symptom: <what happens and when>
   Settings tried: <changes tested and results>

@@ -122,22 +122,150 @@ public enum RenPyVersionDetector {
         return nil
     }
 
-    public static func parseGameVersion(in gameRoot: URL) -> String? {
-        parseOptionsValue(in: gameRoot, pattern: #"(?m)^\s*(?:define\s+)?config\.version\s*=\s*(?:_\(\s*)?[ru]?["']([^"'\n]+)["']"#)
+    public static func parseGameVersion(in gameRoot: URL, fallbackName: String? = nil) -> String? {
+        if let text = readOptionsSourceText(in: gameRoot) {
+            if let quoted = extractQuotedOptionsAssignment(
+                in: text,
+                lhsPattern: #"(?m)^\s*(?:define\s+)?config\.version\s*=\s*(?:__\(|_\()?\s*[ru]?"#
+            ), !quoted.contains("{"), !quoted.contains("}") {
+                return quoted
+            }
+            if let numeric = extractRegexValue(
+                in: text,
+                pattern: #"(?m)^\s*(?:define\s+)?config\.version\s*=\s*(\d+(?:\.\d+)*)\b"#
+            ) {
+                return numeric
+            }
+            if let buildVer = extractQuotedOptionsAssignment(
+                in: text,
+                lhsPattern: #"(?m)^\s*(?:define\s+)?build\.version\s*=\s*(?:__\(|_\()?\s*[ru]?"#
+            ), !buildVer.contains("{"), !buildVer.contains("}") {
+                return buildVer
+            }
+        }
+        if let fallbackName {
+            return GameVersionFormatter.extractVersion(fromName: fallbackName)
+        }
+        return nil
+    }
+
+    public static func parseGameName(in gameRoot: URL) -> String? {
+        guard let text = readOptionsSourceText(in: gameRoot) else { return nil }
+        let lhsPatterns = [
+            #"(?m)^\s*(?:define\s+)?config\.name\s*=\s*(?:__\(|_\()?\s*[ru]?"#,
+            #"(?m)^\s*(?:define\s+)?build\.name\s*=\s*(?:__\(|_\()?\s*[ru]?"#,
+        ]
+        let placeholders: Set<String> = ["ren'py", "a ren'py game", "my game"]
+        for lhs in lhsPatterns {
+            if let raw = extractQuotedOptionsAssignment(in: text, lhsPattern: lhs) {
+                let lower = raw.lowercased()
+                if !placeholders.contains(lower) && !raw.contains("{") && !raw.contains("}") {
+                    return raw
+                }
+            }
+        }
+        return nil
     }
 
     public static func parseConfiguredSaveDirName(in gameRoot: URL) -> String? {
-        parseOptionsValue(in: gameRoot, pattern: #"(?m)^\s*(?:define\s+)?config\.save_directory\s*=\s*[ru]?["']([^"'\n]+)["']"#)
+        if let text = readOptionsSourceText(in: gameRoot),
+           let val = extractQuotedOptionsAssignment(
+               in: text,
+               lhsPattern: #"(?m)^\s*(?:define\s+)?config\.save_directory\s*=\s*[ru]?"#
+           ) {
+            return val
+        }
+
+        // Byte-scan fallback for synthetic/minimal options.rpyc files that lack full AST Define nodes.
+        let gameSubdir = gameRoot.appendingPathComponent("game", isDirectory: true)
+        if let looseRpyc = findCaseInsensitiveFile(named: "options.rpyc", in: gameSubdir)
+            ?? findCaseInsensitiveFile(named: "options.rpyc", in: gameRoot),
+           let data = try? Data(contentsOf: looseRpyc, options: .mappedIfSafe),
+           let val = extractSaveDirectoryFromRpyc(data) {
+            return val
+        }
+        for archive in listRPAArchivesDescending(in: gameSubdir) {
+            if let key = archive.listEntries().first(where: { $0.lowercased() == "options.rpyc" || $0.lowercased().hasSuffix("/options.rpyc") }),
+               let data = try? archive.readEntry(key),
+               let val = extractSaveDirectoryFromRpyc(data) {
+                return val
+            }
+        }
+        return nil
     }
 
-    private static func parseOptionsValue(in gameRoot: URL, pattern: String) -> String? {
-        let optionsURL = gameRoot.appendingPathComponent("game/options.rpy")
-        guard let fh = try? FileHandle(forReadingFrom: optionsURL),
-              let data = try? fh.read(upToCount: 262_144) else {
-            return nil
+    private static func listRPAArchivesDescending(in gameSubdir: URL) -> [RPAArchive] {
+        guard let items = try? FileManager.default.contentsOfDirectory(at: gameSubdir, includingPropertiesForKeys: nil) else {
+            return []
         }
-        try? fh.close()
-        let text = String(decoding: data, as: UTF8.self)
+        return items
+            .filter { $0.pathExtension.lowercased() == "rpa" }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
+            .compactMap { try? RPAArchive(fileURL: $0) }
+    }
+
+    private static func readOptionsSourceText(in gameRoot: URL) -> String? {
+        let gameSubdir = gameRoot.appendingPathComponent("game", isDirectory: true)
+        // 1. Loose options.rpy
+        if let optionsURL = findCaseInsensitiveFile(named: "options.rpy", in: gameSubdir)
+            ?? findCaseInsensitiveFile(named: "options.rpy", in: gameRoot),
+           let fh = try? FileHandle(forReadingFrom: optionsURL),
+           let data = try? fh.read(upToCount: 262_144) {
+            try? fh.close()
+            return String(decoding: data, as: UTF8.self)
+        }
+        // 2. RPA-packed options.rpy
+        let archives = listRPAArchivesDescending(in: gameSubdir)
+        for archive in archives {
+            if let key = archive.listEntries().first(where: { $0.lowercased() == "options.rpy" || $0.lowercased().hasSuffix("/options.rpy") }),
+               let data = try? archive.readEntry(key) {
+                return String(decoding: data.prefix(262_144), as: UTF8.self)
+            }
+        }
+        // 3. Loose compiled-only options.rpyc
+        if let rpycURL = findCaseInsensitiveFile(named: "options.rpyc", in: gameSubdir)
+            ?? findCaseInsensitiveFile(named: "options.rpyc", in: gameRoot),
+           let data = try? Data(contentsOf: rpycURL, options: .mappedIfSafe),
+           let synthetic = RpycInspector.extractSyntheticScript(from: data) {
+            return synthetic
+        }
+        // 4. RPA-packed compiled-only options.rpyc
+        for archive in archives {
+            if let key = archive.listEntries().first(where: { $0.lowercased() == "options.rpyc" || $0.lowercased().hasSuffix("/options.rpyc") }),
+               let data = try? archive.readEntry(key),
+               let synthetic = RpycInspector.extractSyntheticScript(from: data) {
+                return synthetic
+            }
+        }
+        return nil
+    }
+
+    private static func findCaseInsensitiveFile(named target: String, in dir: URL) -> URL? {
+        let lowerTarget = target.lowercased()
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        return items.first { $0.lastPathComponent.lowercased() == lowerTarget }
+    }
+
+    private static func extractQuotedOptionsAssignment(in text: String, lhsPattern: String) -> String? {
+        // Match double-quoted strings containing apostrophes (e.g. "A Ren'Py Game")
+        // or single-quoted strings containing double quotes without cross-matching delimiters.
+        let patterns = [
+            lhsPattern + #""([^"\n]+)""#,
+            lhsPattern + #"'([^'\n]+)'"#,
+        ]
+        for pattern in patterns {
+            if let value = extractRegexValue(in: text, pattern: pattern) {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func extractRegexValue(in text: String, pattern: String) -> String? {
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               match.numberOfRanges >= 2,
@@ -146,6 +274,65 @@ public enum RenPyVersionDetector {
         }
         let cleaned = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private static func extractSaveDirectoryFromRpyc(_ data: Data) -> String? {
+        let rpc2Magic = Data("RENPY RPC2".utf8)
+        guard data.count >= 22, data.starts(with: rpc2Magic) else { return nil }
+
+        let base = data.startIndex
+        var pos = 10
+        while pos + 12 <= data.count {
+            let slot = data.readUInt32LE(at: base + pos)
+            let start = data.readUInt32LE(at: base + pos + 4)
+            let length = data.readUInt32LE(at: base + pos + 8)
+            pos += 12
+            if slot == 0 { break }
+            guard slot == 1 else { continue }
+
+            let s = Int(start)
+            let l = Int(length)
+            guard s >= 0, l > 0, s <= data.count, l <= data.count - s else { return nil }
+            let compressed = data.subdata(in: (base + s)..<(base + s + l))
+            guard let inflated = try? ZlibCodec.inflate(compressed, rawDeflate: false, maxOutputBytes: 4 * 1024 * 1024) else {
+                return nil
+            }
+
+            let needle = Data("save_directory".utf8)
+            let invalidChars = CharacterSet(charactersIn: "/\\:*?\"<>|\r\n\t\0")
+            var searchStart = inflated.startIndex
+            while let hit = inflated.range(of: needle, in: searchStart..<inflated.endIndex) {
+                let winStart = hit.upperBound
+                let winEnd = min(inflated.endIndex, winStart + 128)
+                if winStart < winEnd {
+                    let window = inflated[winStart..<winEnd]
+                    var idx = window.startIndex
+                    while idx < window.endIndex {
+                        let byte = window[idx]
+                        if byte == 0x22 || byte == 0x27 { // " or '
+                            let quote = byte
+                            let strStart = window.index(after: idx)
+                            if let strEnd = window[strStart..<window.endIndex].firstIndex(of: quote),
+                               strEnd > strStart {
+                                let raw = String(decoding: window[strStart..<strEnd], as: UTF8.self)
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !raw.isEmpty,
+                                   raw.count <= 120,
+                                   raw.rangeOfCharacter(from: invalidChars) == nil,
+                                   raw.lowercased() != "save_directory",
+                                   raw.lowercased() != "config" {
+                                    return raw
+                                }
+                            }
+                        }
+                        idx = window.index(after: idx)
+                    }
+                }
+                searchStart = hit.upperBound
+            }
+            return nil
+        }
+        return nil
     }
 
     static func parseVersionTuple(in text: String) -> SemVer? {

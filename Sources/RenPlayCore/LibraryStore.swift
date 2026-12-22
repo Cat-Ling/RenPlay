@@ -26,6 +26,54 @@ public enum SaveRetentionError: Error, LocalizedError, Sendable {
     }
 }
 
+public enum DemoInstallError: Error, LocalizedError, Sendable {
+    case alreadyInstalled(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .alreadyInstalled(let name):
+            return "Demo game '\(name)' is already in your library."
+        }
+    }
+}
+
+public enum GameImportError: Error, LocalizedError, Equatable, Sendable {
+    case notARenPyGame(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .notARenPyGame(let name):
+            return "'\(name)' does not appear to be a Ren'Py game (no .rpy, .rpyc, or .rpa game files found)."
+        }
+    }
+}
+
+public struct ArtworkRefreshSummary: Sendable, Equatable {
+    public let totalGames: Int
+    public let updatedCount: Int
+    public let smbOfflineCount: Int
+
+    public init(totalGames: Int, updatedCount: Int, smbOfflineCount: Int) {
+        self.totalGames = totalGames
+        self.updatedCount = updatedCount
+        self.smbOfflineCount = smbOfflineCount
+    }
+}
+
+public struct MetadataRefreshSummary: Sendable, Equatable {
+    public let totalGames: Int
+    public let titlesUpdated: Int
+    public let versionsUpdated: Int
+    public let enginesUpdated: Int
+
+    public init(totalGames: Int, titlesUpdated: Int, versionsUpdated: Int, enginesUpdated: Int) {
+        self.totalGames = totalGames
+        self.titlesUpdated = titlesUpdated
+        self.versionsUpdated = versionsUpdated
+        self.enginesUpdated = enginesUpdated
+    }
+}
+
 public enum CustomArtworkKind: Sendable {
     case cover
     case hero
@@ -157,11 +205,15 @@ public final class LibraryStore: @unchecked Sendable {
     }
 
     public func loadSettings() -> AppSettings {
-        guard let data = try? Data(contentsOf: settingsFileURL),
-              let decoded = try? decoder.decode(AppSettings.self, from: data) else {
+        guard let data = try? Data(contentsOf: settingsFileURL) else {
             return AppSettings()
         }
-        return decoded
+        do {
+            return try decoder.decode(AppSettings.self, from: data)
+        } catch {
+            preserveCorruptFileIfNeeded(at: settingsFileURL, data: data)
+            return AppSettings()
+        }
     }
 
     public func saveSettings(_ settings: AppSettings) throws {
@@ -171,11 +223,15 @@ public final class LibraryStore: @unchecked Sendable {
     }
 
     public func loadGames() -> [GameEntry] {
-        guard let data = try? Data(contentsOf: libraryFileURL),
-              let decoded = try? decoder.decode([GameEntry].self, from: data) else {
+        guard let data = try? Data(contentsOf: libraryFileURL) else {
             return []
         }
-        return decoded
+        do {
+            return try decoder.decode([GameEntry].self, from: data)
+        } catch {
+            preserveCorruptFileIfNeeded(at: libraryFileURL, data: data)
+            return []
+        }
     }
 
     public func saveGames(_ games: [GameEntry]) throws {
@@ -185,11 +241,23 @@ public final class LibraryStore: @unchecked Sendable {
     }
 
     public func loadSMBServers() -> [SMBServerProfile] {
-        guard let data = try? Data(contentsOf: smbServersFileURL),
-              let decoded = try? decoder.decode([SMBServerProfile].self, from: data) else {
+        guard let data = try? Data(contentsOf: smbServersFileURL) else {
             return []
         }
-        return decoded
+        do {
+            return try decoder.decode([SMBServerProfile].self, from: data)
+        } catch {
+            preserveCorruptFileIfNeeded(at: smbServersFileURL, data: data)
+            return []
+        }
+    }
+
+    private func preserveCorruptFileIfNeeded(at url: URL, data: Data) {
+        guard !data.isEmpty else { return }
+        let backupURL = url.appendingPathExtension("corrupt")
+        if !FileManager.default.fileExists(atPath: backupURL.path) {
+            try? data.write(to: backupURL, options: .atomic)
+        }
     }
 
     public func saveSMBServers(_ servers: [SMBServerProfile]) throws {
@@ -315,7 +383,10 @@ public final class LibraryStore: @unchecked Sendable {
                 progress: progress
             )
             let detected = RenPyVersionDetector.detectVersion(in: localDir)
-            let gameVer = RenPyVersionDetector.parseGameVersion(in: localDir)
+            let gameVer = RenPyVersionDetector.parseGameVersion(
+                in: localDir,
+                fallbackName: URL(fileURLWithPath: normalizedRoot).lastPathComponent
+            )
             let cover = extractCoverIfNeeded(in: localDir)
             let totalSize = computeGameSizeBytes(in: localDir, isRemote: true)
             let source = SMBGameSource(
@@ -329,8 +400,9 @@ public final class LibraryStore: @unchecked Sendable {
                 isGuest: server.isGuest,
                 lastSyncedAt: Date()
             )
+            let displayTitle = RenPyVersionDetector.parseGameName(in: localDir) ?? rawTitle
             var entry = GameEntry(
-                displayName: rawTitle,
+                displayName: displayTitle,
                 folderName: folderName,
                 detectedEngineVersion: detected?.libraryLabel,
                 coverRelativePath: cover,
@@ -381,7 +453,10 @@ public final class LibraryStore: @unchecked Sendable {
         var updated = game
         updated.detectedEngineVersion = detected?.libraryLabel
         if updated.gameVersion == nil {
-            updated.gameVersion = RenPyVersionDetector.parseGameVersion(in: localDir)
+            updated.gameVersion = RenPyVersionDetector.parseGameVersion(
+                in: localDir,
+                fallbackName: URL(fileURLWithPath: normalizedRoot).lastPathComponent
+            )
         }
         updated.sizeBytes = computeGameSizeBytes(in: localDir, isRemote: true)
         updated.coverRelativePath = cover
@@ -422,12 +497,14 @@ public final class LibraryStore: @unchecked Sendable {
             presentFolderNames.insert(folder)
 
             if !existingFolders.contains(folder) {
+                guard Self.isValidRenPyGame(at: dir) else { continue }
                 let detected = RenPyVersionDetector.detectVersion(in: dir)
-                let gameVer = RenPyVersionDetector.parseGameVersion(in: dir)
+                let gameVer = RenPyVersionDetector.parseGameVersion(in: dir, fallbackName: dir.lastPathComponent)
                 let cover = extractCoverIfNeeded(in: dir)
                 let size = computeGameSizeBytes(in: dir, isRemote: false)
+                let displayTitle = RenPyVersionDetector.parseGameName(in: dir) ?? folder
                 var entry = GameEntry(
-                    displayName: folder,
+                    displayName: displayTitle,
                     folderName: folder,
                     detectedEngineVersion: detected?.libraryLabel,
                     coverRelativePath: cover,
@@ -445,15 +522,25 @@ public final class LibraryStore: @unchecked Sendable {
                 games[idx].detectedEngineVersion = RenPyVersionDetector.detectVersion(in: gDir)?.libraryLabel
             }
             if games[idx].gameVersion == nil {
-                games[idx].gameVersion = RenPyVersionDetector.parseGameVersion(in: gDir)
+                games[idx].gameVersion = RenPyVersionDetector.parseGameVersion(in: gDir, fallbackName: gDir.lastPathComponent)
             }
             if games[idx].sizeBytes == nil {
                 games[idx].sizeBytes = computeGameSizeBytes(in: gDir, isRemote: games[idx].remoteSource != nil)
             }
+            let coverNeedsRefresh: Bool
+            if let rel = games[idx].coverRelativePath {
+                let coverURL = gDir.appendingPathComponent(rel)
+                coverNeedsRefresh = !fm.fileExists(atPath: coverURL.path)
+            } else {
+                coverNeedsRefresh = true
+            }
+            if coverNeedsRefresh {
+                games[idx].coverRelativePath = extractCoverIfNeeded(in: gDir)
+            }
             reconcileSessionStats(for: &games[idx])
         }
 
-        for game in games where !presentFolderNames.contains(game.folderName) {
+        for game in games where game.remoteSource == nil && !presentFolderNames.contains(game.folderName) {
             let saveDir = saveDirectory(for: game)
             if fm.fileExists(atPath: saveDir.path),
                !fm.fileExists(atPath: saveDir.appendingPathComponent(Self.saveMetaFileName).path) {
@@ -461,7 +548,8 @@ public final class LibraryStore: @unchecked Sendable {
             }
         }
 
-        games.removeAll { !presentFolderNames.contains($0.folderName) }
+        // Preserve SMB game entries even if their local script cache folder is missing.
+        games.removeAll { $0.remoteSource == nil && !presentFolderNames.contains($0.folderName) }
         try saveGames(games)
         return games
     }
@@ -469,6 +557,7 @@ public final class LibraryStore: @unchecked Sendable {
     public func importGameArchive(
         from archiveURL: URL,
         preferredName: String? = nil,
+        password: String? = nil,
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) throws -> GameEntry {
         ensureDirectories()
@@ -476,16 +565,24 @@ public final class LibraryStore: @unchecked Sendable {
         let staging = fm.temporaryDirectory.appendingPathComponent("renplay-import-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: staging) }
 
-        try ArchiveExtractor.extractArchive(at: archiveURL, to: staging, progress: progress)
+        try ArchiveExtractor.extractArchive(at: archiveURL, to: staging, password: password, progress: progress)
         let gameRoot = ArchiveExtractor.locateGameRoot(inside: staging)
+        guard Self.isValidRenPyGame(at: gameRoot) else {
+            throw GameImportError.notARenPyGame(archiveURL.lastPathComponent)
+        }
 
-        let rawTitle = preferredName ?? ArchiveExtractor.stripArchiveExtension(from: archiveURL.lastPathComponent)
+        let rawTitle = preferredName
+            ?? RenPyVersionDetector.parseGameName(in: gameRoot)
+            ?? ArchiveExtractor.stripArchiveExtension(from: archiveURL.lastPathComponent)
         let folderName = uniqueFolderName(base: sanitizeFolderName(rawTitle))
         let finalDir = gamesDir.appendingPathComponent(folderName, isDirectory: true)
         try fm.moveItem(at: gameRoot, to: finalDir)
 
         let detected = RenPyVersionDetector.detectVersion(in: finalDir)
-        let gameVer = RenPyVersionDetector.parseGameVersion(in: finalDir)
+        let gameVer = RenPyVersionDetector.parseGameVersion(
+            in: finalDir,
+            fallbackName: ArchiveExtractor.stripArchiveExtension(from: archiveURL.lastPathComponent)
+        )
         let cover = extractCoverIfNeeded(in: finalDir)
         let size = computeGameSizeBytes(in: finalDir, isRemote: false)
         var entry = GameEntry(
@@ -506,15 +603,18 @@ public final class LibraryStore: @unchecked Sendable {
 
     public func importGameFolder(from sourceFolder: URL) throws -> GameEntry {
         ensureDirectories()
-        let rawTitle = sourceFolder.lastPathComponent
+        let gameRoot = ArchiveExtractor.locateGameRoot(inside: sourceFolder)
+        guard Self.isValidRenPyGame(at: gameRoot) else {
+            throw GameImportError.notARenPyGame(sourceFolder.lastPathComponent)
+        }
+        let rawTitle = RenPyVersionDetector.parseGameName(in: gameRoot) ?? sourceFolder.lastPathComponent
         let folderName = uniqueFolderName(base: sanitizeFolderName(rawTitle))
         let finalDir = gamesDir.appendingPathComponent(folderName, isDirectory: true)
 
-        let gameRoot = ArchiveExtractor.locateGameRoot(inside: sourceFolder)
         try copyDirectoryResilient(from: gameRoot, to: finalDir)
 
         let detected = RenPyVersionDetector.detectVersion(in: finalDir)
-        let gameVer = RenPyVersionDetector.parseGameVersion(in: finalDir)
+        let gameVer = RenPyVersionDetector.parseGameVersion(in: finalDir, fallbackName: sourceFolder.lastPathComponent)
         let cover = extractCoverIfNeeded(in: finalDir)
         let size = computeGameSizeBytes(in: finalDir, isRemote: false)
         var entry = GameEntry(
@@ -601,15 +701,19 @@ public final class LibraryStore: @unchecked Sendable {
                     if reservedDirNames.contains(name.lowercased()) {
                         continue
                     }
-                    if looksLikeRenPyGameFolder(at: item) {
+                    if Self.isValidRenPyGame(at: ArchiveExtractor.locateGameRoot(inside: item)) {
                         _ = try importGameFolder(from: item)
                         try? fm.removeItem(at: item)
                         importedCount += 1
                     }
                 } else if ArchiveExtractor.isSupportedArchive(item) {
-                    _ = try importGameArchive(from: item, progress: progress)
-                    try? fm.removeItem(at: item)
-                    importedCount += 1
+                    do {
+                        _ = try importGameArchive(from: item, progress: progress)
+                        try? fm.removeItem(at: item)
+                        importedCount += 1
+                    } catch GameImportError.notARenPyGame, ArchiveError.encryptedArchive {
+                        continue
+                    }
                 }
             }
         }
@@ -622,9 +726,13 @@ public final class LibraryStore: @unchecked Sendable {
         for item in gameTopItems {
             let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
             if !isDir && ArchiveExtractor.isSupportedArchive(item) {
-                _ = try importGameArchive(from: item, progress: progress)
-                try? fm.removeItem(at: item)
-                importedCount += 1
+                do {
+                    _ = try importGameArchive(from: item, progress: progress)
+                    try? fm.removeItem(at: item)
+                    importedCount += 1
+                } catch GameImportError.notARenPyGame, ArchiveError.encryptedArchive {
+                    continue
+                }
             }
         }
 
@@ -632,21 +740,43 @@ public final class LibraryStore: @unchecked Sendable {
         return importedCount
     }
 
-    private func looksLikeRenPyGameFolder(at url: URL) -> Bool {
+    public static func isValidRenPyGame(at root: URL) -> Bool {
         let fm = FileManager.default
-        if fm.fileExists(atPath: url.appendingPathComponent("game").path)
-            || fm.fileExists(atPath: url.appendingPathComponent("renpy").path)
-            || fm.fileExists(atPath: url.appendingPathComponent("script_version.txt").path) {
-            return true
+        let gameSubdir = root.appendingPathComponent("game", isDirectory: true)
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: gameSubdir.path, isDirectory: &isDir), isDir.boolValue {
+            return directoryContainsRenPyFile(gameSubdir, maxDepth: 4, maxEntries: 500)
         }
-        let children = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
-        for child in children {
-            let ext = child.pathExtension.lowercased()
-            if ext == "rpa" || ext == "rpy" || ext == "rpyc" {
-                return true
+        return directoryContainsRenPyFile(root, maxDepth: 2, maxEntries: 300)
+    }
+
+    private static func directoryContainsRenPyFile(_ dir: URL, maxDepth: Int, maxEntries: Int) -> Bool {
+        let fm = FileManager.default
+        let renpyExts: Set<String> = ["rpy", "rpyc", "rpa", "rpym", "rpymc", "rpyb", "rpe"]
+        let skipDirs: Set<String> = ["renpy", "lib", "cache", "saves", "save", ".git", "__pycache__"]
+        guard let enumerator = fm.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        let baseDepth = dir.standardizedFileURL.pathComponents.count
+        var checked = 0
+        while let url = enumerator.nextObject() as? URL {
+            checked += 1
+            if checked > maxEntries {
+                break
             }
-            if (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
-               fm.fileExists(atPath: child.appendingPathComponent("game").path) {
+            let relDepth = url.standardizedFileURL.pathComponents.count - baseDepth
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+            if vals?.isDirectory == true {
+                if relDepth >= maxDepth || skipDirs.contains(url.lastPathComponent.lowercased()) {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            if vals?.isRegularFile == true && renpyExts.contains(url.pathExtension.lowercased()) {
                 return true
             }
         }
@@ -659,10 +789,10 @@ public final class LibraryStore: @unchecked Sendable {
         if deleteSaves {
             try? fm.removeItem(at: saveDir)
             try? fm.removeItem(at: backupDirectory(for: game))
-        } else if fm.fileExists(atPath: saveDir.path) {
+        } else if fm.fileExists(atPath: saveDir.path) || fm.fileExists(atPath: backupDirectory(for: game).path) {
             // The key must be read from the game folder before it is removed below.
-            let key = saveKey(forGameRoot: gameDirectory(for: game), displayName: game.displayName, remoteSource: game.remoteSource)
-            writeSaveMeta(for: game, saveKey: key)
+            let keys = saveIdentityKeys(forGameRoot: gameDirectory(for: game), displayName: game.displayName, remoteSource: game.remoteSource)
+            writeSaveMeta(for: game, saveKey: keys[0], alternateKeys: Array(keys.dropFirst()))
         }
         try? fm.removeItem(at: gameDirectory(for: game))
         var games = loadGames()
@@ -934,6 +1064,9 @@ public final class LibraryStore: @unchecked Sendable {
     }
 
     public func setCustomArtwork(data: Data, kind: CustomArtworkKind, for game: GameEntry) throws -> GameEntry {
+        guard ArtworkInspector.inspectImageData(data) != nil else {
+            throw ArtworkError.invalidImage
+        }
         let dir = gameDirectory(for: game)
         let dest = dir.appendingPathComponent(kind.fileName)
         try data.write(to: dest, options: .atomic)
@@ -999,6 +1132,14 @@ public final class LibraryStore: @unchecked Sendable {
         let items = (try? fm.contentsOfDirectory(at: exportsDir, includingPropertiesForKeys: nil)) ?? []
         for item in items {
             try? fm.removeItem(at: item)
+        }
+    }
+
+    public func clearAllBackups() throws {
+        let fm = FileManager.default
+        let items = (try? fm.contentsOfDirectory(at: backupsDir, includingPropertiesForKeys: nil)) ?? []
+        for item in items {
+            try fm.removeItem(at: item)
         }
     }
 
@@ -1075,20 +1216,53 @@ public final class LibraryStore: @unchecked Sendable {
         return localBytes + remoteBytes
     }
 
-    // Stable identity for a game's saves across remove/re-add, preferring the game's own save_directory.
-    func saveKey(forGameRoot root: URL, displayName: String, remoteSource: SMBGameSource?) -> String {
-        let optionsURL = root.appendingPathComponent("game/options.rpy")
-        let pattern = #"(?m)^\s*(?:define\s+)?config\.save_directory\s*=\s*[ru]?["']([^"'\n]+)["']"#
-        if let text = try? String(contentsOf: optionsURL, encoding: .utf8),
-           let regex = try? NSRegularExpression(pattern: pattern),
-           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-           let range = Range(match.range(at: 1), in: text) {
-            return "savedir:\(text[range])"
+    // Ordered identity keys for matching kept saves across remove/re-import, timestamp changes, and SMB<->Local switches.
+    func saveIdentityKeys(forGameRoot root: URL, displayName: String, remoteSource: SMBGameSource?) -> [String] {
+        var keys: [String] = []
+        var seen = Set<String>()
+        func add(_ key: String) {
+            if seen.insert(key).inserted {
+                keys.append(key)
+            }
+        }
+
+        if let rawSaveDir = RenPyVersionDetector.parseConfiguredSaveDirName(in: root) {
+            add("savedir:\(rawSaveDir)")
+            let stripped = rawSaveDir.replacingOccurrences(of: #"-\d{8,}$"#, with: "", options: .regularExpression)
+            let foldedBase = stripped
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !foldedBase.isEmpty {
+                add("savedir-base:\(foldedBase)")
+            }
         }
         if let remote = remoteSource {
-            return "smb:\(remote.host.lowercased())/\(remote.share.lowercased())/\(remote.remotePath.lowercased())"
+            add("smb:\(remote.host.lowercased())/\(remote.share.lowercased())/\(remote.remotePath.lowercased())")
         }
-        return titleSaveKey(displayName)
+        add(titleSaveKey(displayName))
+        if let baseTitle = normalizedBaseTitle(displayName) {
+            add("title-base:\(baseTitle)")
+        }
+        return keys
+    }
+
+    func saveKey(forGameRoot root: URL, displayName: String, remoteSource: SMBGameSource?) -> String {
+        saveIdentityKeys(forGameRoot: root, displayName: displayName, remoteSource: remoteSource).first
+            ?? titleSaveKey(displayName)
+    }
+
+    private func normalizedBaseTitle(_ displayName: String) -> String? {
+        var s = displayName
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffixPattern = #"(?i)[\s._\-(\[]*(?:pc|mac|osx|linux|win(?:dows)?|android|ios|v\d+(?:\.\d+)*|ver\.?\s*\d+(?:\.\d+)*|season[\s._\-]*\d+|s\d+[\s._\-]*e\d+(?:\.\d+)*|episode[\s._\-]*\d+(?:\.\d+)*|ep\.?[\s._\-]*\d+(?:\.\d+)*|chapter[\s._\-]*\d+(?:\.\d+)*|ch\.?[\s._\-]*\d+(?:\.\d+)*|vol(?:ume)?[\s._\-]*\d+(?:\.\d+)*|part[\s._\-]*\d+(?:\.\d+)*|act[\s._\-]*\d+|book[\s._\-]*\d+|issue[\s._\-]*\d+|arc[\s._\-]*\d+|update[\s._\-]*\d+|release[\s._\-]*\d+|rev\.?[\s._\-]*\d+|demo|public|patreon|beta|alpha|final|complete|build[\s._\-]*\d+)[\s._\-)\]]*$"#
+        for _ in 0..<4 {
+            let next = s.replacingOccurrences(of: suffixPattern, with: "", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-_.()[]")))
+            if next == s { break }
+            s = next
+        }
+        return s.count >= 3 ? s : nil
     }
 
     private func titleSaveKey(_ displayName: String) -> String {
@@ -1114,6 +1288,7 @@ public final class LibraryStore: @unchecked Sendable {
     private struct SaveMeta: Codable {
         var displayName: String
         var saveKey: String
+        var alternateKeys: [String]?
         var updatedAt: Date
     }
 
@@ -1126,26 +1301,82 @@ public final class LibraryStore: @unchecked Sendable {
         return try? decoder.decode(SaveMeta.self, from: data)
     }
 
-    // Best-effort: missing metadata only costs the friendly name and automatic re-linking.
-    private func writeSaveMeta(for game: GameEntry, saveKey: String) {
+    // Best-effort: merges prior keys so re-linking survives renames and SMB<->Local switches.
+    private func writeSaveMeta(for game: GameEntry, saveKey: String, alternateKeys: [String] = []) {
         let saveDir = saveDirectory(for: game)
         try? FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
-        let meta = SaveMeta(displayName: game.displayName, saveKey: saveKey, updatedAt: Date())
+        var mergedAlternates: [String] = []
+        var seen: Set<String> = [saveKey]
+        func appendAlt(_ key: String) {
+            if !key.isEmpty && seen.insert(key).inserted {
+                mergedAlternates.append(key)
+            }
+        }
+        for key in alternateKeys { appendAlt(key) }
+        if let existing = readSaveMeta(in: saveDir) {
+            appendAlt(existing.saveKey)
+            for key in existing.alternateKeys ?? [] { appendAlt(key) }
+        }
+        let meta = SaveMeta(
+            displayName: game.displayName,
+            saveKey: saveKey,
+            alternateKeys: mergedAlternates.isEmpty ? nil : mergedAlternates,
+            updatedAt: Date()
+        )
         guard let data = try? encoder.encode(meta) else { return }
         try? data.write(to: saveDir.appendingPathComponent(Self.saveMetaFileName), options: .atomic)
     }
 
     private func adoptKeptSaves(for entry: inout GameEntry, gameRoot: URL, existing: [GameEntry]) {
-        let key = saveKey(forGameRoot: gameRoot, displayName: entry.displayName, remoteSource: entry.remoteSource)
+        let keys = saveIdentityKeys(forGameRoot: gameRoot, displayName: entry.displayName, remoteSource: entry.remoteSource)
+        let expectedBase = readableSaveFolderBase(gameRoot: gameRoot, displayName: entry.displayName).lowercased()
         let attached = attachedSaveIdentifiers(existing)
         let dirs = (try? FileManager.default.contentsOfDirectory(at: savesDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-        for dir in dirs where !attached.contains(dir.lastPathComponent) && !dir.lastPathComponent.hasPrefix("_") {
-            if readSaveMeta(in: dir)?.saveKey == key {
-                entry.saveIdentifier = dir.lastPathComponent
-                break
+
+        var bestMatch: (id: String, tier: Int, hasData: Bool, newest: Date)?
+        for dir in dirs {
+            let folderID = dir.lastPathComponent
+            guard !attached.contains(folderID), !folderID.hasPrefix("_") else { continue }
+            let saves = saveFilesInDirectory(dir)
+            let backups = backupFilesInDirectory(backupDirectory(forIdentifier: folderID))
+            let hasData = !saves.isEmpty || !backups.isEmpty
+            let newest = (saves + backups)
+                .compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+                .max() ?? Date.distantPast
+
+            var matchedTier: Int?
+            if let meta = readSaveMeta(in: dir) {
+                let storedKeys = Set([meta.saveKey] + (meta.alternateKeys ?? []))
+                for (tierIdx, candidateKey) in keys.enumerated() where storedKeys.contains(candidateKey) {
+                    matchedTier = tierIdx
+                    break
+                }
+            }
+            if matchedTier == nil && hasData && folderID.lowercased() == expectedBase {
+                matchedTier = keys.count
+            }
+
+            guard let tier = matchedTier else { continue }
+            if let cur = bestMatch {
+                let isBetter: Bool
+                if tier != cur.tier {
+                    isBetter = tier < cur.tier
+                } else if hasData != cur.hasData {
+                    isBetter = hasData
+                } else {
+                    isBetter = newest > cur.newest
+                }
+                if isBetter {
+                    bestMatch = (folderID, tier, hasData, newest)
+                }
+            } else {
+                bestMatch = (folderID, tier, hasData, newest)
             }
         }
-        if entry.saveIdentifier == nil {
+
+        if let bestMatch {
+            entry.saveIdentifier = bestMatch.id
+        } else if entry.saveIdentifier == nil {
             let base = readableSaveFolderBase(gameRoot: gameRoot, displayName: entry.displayName)
             var candidate = base
             var suffix = 2
@@ -1155,7 +1386,7 @@ public final class LibraryStore: @unchecked Sendable {
             }
             entry.saveIdentifier = candidate
         }
-        writeSaveMeta(for: entry, saveKey: key)
+        writeSaveMeta(for: entry, saveKey: keys[0], alternateKeys: Array(keys.dropFirst()))
     }
 
     private func readableSaveFolderBase(gameRoot: URL, displayName: String) -> String {
@@ -1171,53 +1402,71 @@ public final class LibraryStore: @unchecked Sendable {
         return fromTitle.hasPrefix("_") ? "Game_\(fromTitle)" : fromTitle
     }
 
-    @discardableResult
-    public func installSmokeTestGame() throws -> GameEntry {
-        ensureDirectories()
+    public static let demoMarkerFileName = ".renplay_demo"
+
+    public func existingDemoGame(in games: [GameEntry]? = nil) -> GameEntry? {
+        let list = games ?? loadGames()
         let fm = FileManager.default
-        let folderName = uniqueFolderName(base: "RenPlay Demo")
+        return list.first { entry in
+            if fm.fileExists(atPath: gameDirectory(for: entry).appendingPathComponent(Self.demoMarkerFileName).path) {
+                return true
+            }
+            let lower = entry.displayName.lowercased()
+            return lower == "the question" || lower == "renplay demo"
+        }
+    }
+
+    @discardableResult
+    public func installDemoGame(fromArchiveURL archiveURL: URL? = nil) throws -> GameEntry {
+        ensureDirectories()
+        let existingGames = loadGames()
+        if let existing = existingDemoGame(in: existingGames) {
+            throw DemoInstallError.alreadyInstalled(existing.displayName)
+        }
+
+        let fm = FileManager.default
+        let folderName = uniqueFolderName(base: "The Question")
         let gameRoot = gamesDir.appendingPathComponent(folderName, isDirectory: true)
-        let scriptDir = gameRoot.appendingPathComponent("game", isDirectory: true)
-        try fm.createDirectory(at: scriptDir, withIntermediateDirectories: true)
 
-        let optionsRpy = """
-        define config.name = _("RenPlay Demo")
-        define gui.show_name = True
-        define config.version = "1.0"
-        define config.save_directory = "RenPlayDemo"
-        """
-        let scriptRpy = """
-        define e = Character("Eileen", color="#6ee7b7")
+        if let archiveURL, fm.fileExists(atPath: archiveURL.path) {
+            let staging = fm.temporaryDirectory.appendingPathComponent("renplay-demo-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: staging) }
+            try ArchiveExtractor.extractArchive(at: archiveURL, to: staging)
+            let locatedRoot = ArchiveExtractor.locateGameRoot(inside: staging)
+            try fm.moveItem(at: locatedRoot, to: gameRoot)
+        } else {
+            let scriptDir = gameRoot.appendingPathComponent("game", isDirectory: true)
+            try fm.createDirectory(at: scriptDir, withIntermediateDirectories: true)
+            let optionsRpy = """
+            define config.name = _("The Question")
+            define gui.show_name = True
+            define config.version = "7.0"
+            define config.save_directory = "the_question"
+            """
+            let scriptRpy = """
+            define s = Character(_("Sylvie"), color="#c8ffc8")
 
-        label start:
-            scene black
-            e "Welcome to RenPlay on iOS."
-            e "This built-in visual novel verifies Python execution, rendering, and save slots."
-            menu:
-                "Test Save & Rollback":
-                    e "Rollback and skip work from the floating RenPlay overlay."
-                "Test Text Input":
-                    $ entered_name = renpy.input("Enter your name:", default="Traveler")
-                    e "Hello, [entered_name]! You can hide and reopen the keyboard anytime."
-                "Check Platform":
-                    python:
-                        import sys, renpy
-                        ver = renpy.version()
-                        py = sys.version.split()[0]
-                    e "Running Ren'Py [ver] on Python [py]."
-            e "Demo complete. Returning to title screen."
-            return
-        """
-        try optionsRpy.write(to: scriptDir.appendingPathComponent("options.rpy"), atomically: true, encoding: .utf8)
-        try scriptRpy.write(to: scriptDir.appendingPathComponent("script.rpy"), atomically: true, encoding: .utf8)
-        try "8.5.3\n".write(to: gameRoot.appendingPathComponent("script_version.txt"), atomically: true, encoding: .utf8)
+            label start:
+                scene black
+                s "Welcome to The Question on RenPlay."
+                return
+            """
+            try optionsRpy.write(to: scriptDir.appendingPathComponent("options.rpy"), atomically: true, encoding: .utf8)
+            try scriptRpy.write(to: scriptDir.appendingPathComponent("script.rpy"), atomically: true, encoding: .utf8)
+            try "8.5.3\n".write(to: gameRoot.appendingPathComponent("script_version.txt"), atomically: true, encoding: .utf8)
+        }
 
+        try? Data("demo\n".utf8).write(to: gameRoot.appendingPathComponent(Self.demoMarkerFileName), options: .atomic)
+
+        let detected = RenPyVersionDetector.detectVersion(in: gameRoot)?.libraryLabel ?? "8.5.3"
+        let gameVer = RenPyVersionDetector.parseGameVersion(in: gameRoot) ?? "7.0"
+        let cover = extractCoverIfNeeded(in: gameRoot)
         var entry = GameEntry(
-            displayName: "RenPlay Demo",
+            displayName: "The Question",
             folderName: folderName,
-            detectedEngineVersion: "8.5.3",
-            coverRelativePath: nil,
-            gameVersion: "1.0",
+            detectedEngineVersion: detected,
+            coverRelativePath: cover,
+            gameVersion: gameVer,
             sizeBytes: computeGameSizeBytes(in: gameRoot, isRemote: false)
         )
         var games = loadGames()
@@ -1227,46 +1476,296 @@ public final class LibraryStore: @unchecked Sendable {
         return entry
     }
 
-    public func extractCoverIfNeeded(in gameRoot: URL) -> String? {
+    @discardableResult
+    public func installSmokeTestGame() throws -> GameEntry {
+        try installDemoGame(fromArchiveURL: nil)
+    }
+
+    public func extractCoverIfNeeded(in gameRoot: URL, forceRefresh: Bool = false) -> String? {
         let fm = FileManager.default
         let cachedCover = ".renplay_cover.png"
-        if fm.fileExists(atPath: gameRoot.appendingPathComponent(cachedCover).path) {
-            return cachedCover
-        }
-
-        let candidates = [
-            "game/gui/main_menu.png",
-            "game/gui/game_menu.png",
-            "game/gui/window_icon.png",
-            "game/images/bg.png",
-            "game/gui/main_menu.jpg",
-        ]
-        for rel in candidates {
-            if fm.fileExists(atPath: gameRoot.appendingPathComponent(rel).path) {
-                return rel
+        let cachedURL = gameRoot.appendingPathComponent(cachedCover)
+        if !forceRefresh && fm.fileExists(atPath: cachedURL.path) {
+            if let cachedData = try? Data(contentsOf: cachedURL),
+               ArtworkInspector.isUsableArtwork(cachedData, allowIconSize: true) {
+                return cachedCover
             }
+            try? fm.removeItem(at: cachedURL)
         }
 
         let gameSubdir = gameRoot.appendingPathComponent("game")
+        let validExts: Set<String> = ["png", "jpg", "jpeg", "webp"]
+        let skipDirs: Set<String> = ["cache", "saves", "save"]
+        let maxCoverBytes = 16 * 1024 * 1024
+
+        // Open .rpa archives descending so patch archives shadow base archives.
+        var archives: [RPAArchive] = []
+        var rpaLookup: [String: (archive: RPAArchive, key: String)] = [:]
+        var rpaImagePaths: [String] = []
         if let items = try? fm.contentsOfDirectory(at: gameSubdir, includingPropertiesForKeys: nil) {
-            for item in items where item.pathExtension.lowercased() == "rpa" {
-                guard let archive = try? RPAArchive(fileURL: item) else { continue }
-                let archiveCandidates = [
-                    "gui/main_menu.png",
-                    "gui/game_menu.png",
-                    "gui/window_icon.png",
-                ]
-                for target in archiveCandidates {
-                    if let data = try? archive.readEntry(target) {
-                        let outURL = gameRoot.appendingPathComponent(cachedCover)
-                        if (try? data.write(to: outURL, options: .atomic)) != nil {
-                            return cachedCover
-                        }
+            let rpaItems = items
+                .filter { $0.pathExtension.lowercased() == "rpa" }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
+            archives = rpaItems.compactMap { try? RPAArchive(fileURL: $0) }
+            for archive in archives {
+                for entry in archive.listEntries() {
+                    let norm = entry.replacingOccurrences(of: "\\", with: "/")
+                    let lower = norm.lowercased()
+                    guard rpaLookup[lower] == nil else { continue }
+                    rpaLookup[lower] = (archive, entry)
+                    let ext = URL(fileURLWithPath: lower).pathExtension
+                    if validExts.contains(ext) {
+                        rpaImagePaths.append(norm)
                     }
                 }
             }
         }
+
+        // Index loose still images under game/ for case-insensitive resolution (capped at 4000 files).
+        var looseLookup: [String: String] = [:]
+        var looseImagePaths: [String] = []
+        if fm.fileExists(atPath: gameSubdir.path),
+           let enumerator = fm.enumerator(
+               at: gameSubdir,
+               includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey],
+               options: [.skipsHiddenFiles]
+           ) {
+            let gamePrefix = gameSubdir.standardizedFileURL.path.hasSuffix("/")
+                ? gameSubdir.standardizedFileURL.path
+                : gameSubdir.standardizedFileURL.path + "/"
+            while let url = enumerator.nextObject() as? URL, looseImagePaths.count < 4000 {
+                let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
+                if vals?.isDirectory == true {
+                    if skipDirs.contains(url.lastPathComponent.lowercased()) {
+                        enumerator.skipDescendants()
+                    }
+                    continue
+                }
+                guard vals?.isRegularFile == true,
+                      let size = vals?.fileSize,
+                      size > 0,
+                      size <= maxCoverBytes else { continue }
+                let ext = url.pathExtension.lowercased()
+                guard validExts.contains(ext) else { continue }
+                let stdPath = url.standardizedFileURL.path
+                let rel = stdPath.hasPrefix(gamePrefix) ? String(stdPath.dropFirst(gamePrefix.count)) : url.lastPathComponent
+                let norm = rel.replacingOccurrences(of: "\\", with: "/")
+                let lower = norm.lowercased()
+                if looseLookup[lower] == nil {
+                    looseLookup[lower] = norm
+                    looseImagePaths.append(norm)
+                }
+            }
+        }
+
+        var availableImagePaths = looseImagePaths
+        var seenAvail = Set(looseImagePaths.map { $0.lowercased() })
+        for path in rpaImagePaths where seenAvail.insert(path.lowercased()).inserted {
+            availableImagePaths.append(path)
+        }
+
+        func tryCandidate(_ gameRelPath: String, allowIconSize: Bool) -> String? {
+            let lower = gameRelPath.replacingOccurrences(of: "\\", with: "/").lowercased()
+            if let actualRel = looseLookup[lower] {
+                let url = gameSubdir.appendingPathComponent(actualRel)
+                if let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                   ArtworkInspector.isUsableArtwork(data, allowIconSize: allowIconSize) {
+                    if forceRefresh {
+                        try? fm.removeItem(at: cachedURL)
+                    }
+                    return "game/\(actualRel)"
+                }
+            }
+            if let hit = rpaLookup[lower],
+               let data = try? hit.archive.readEntry(hit.key),
+               data.count <= maxCoverBytes,
+               ArtworkInspector.isUsableArtwork(data, allowIconSize: allowIconSize),
+               (try? data.write(to: cachedURL, options: .atomic)) != nil {
+                return cachedCover
+            }
+            return nil
+        }
+
+        // 0. Script-detected main menu background & splashscreen artwork (highest priority).
+        let scriptCovers = ArtworkInspector.discoverScriptCoverCandidates(
+            inGameDir: gameSubdir,
+            archives: archives
+        )
+        let autoMatches = ArtworkInspector.autoImageMatches(
+            forTags: scriptCovers.imageTags,
+            availablePaths: availableImagePaths
+        )
+        for path in scriptCovers.primaryPaths + autoMatches {
+            if let picked = tryCandidate(path, allowIconSize: false) {
+                return picked
+            }
+        }
+
+        // 1. Standard Ren'Py cover/splash filenames (loose game-relative & root-relative, then .rpa).
+        for group in ArtworkInspector.primaryCoverCandidateGroups {
+            if group.isGameRootRelative {
+                for rel in group.paths {
+                    let url = gameRoot.appendingPathComponent(rel)
+                    guard fm.fileExists(atPath: url.path),
+                          let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                          ArtworkInspector.isUsableArtwork(data, allowIconSize: group.allowIconSize) else {
+                        continue
+                    }
+                    return rel
+                }
+            } else {
+                for rel in group.paths {
+                    if let picked = tryCandidate(rel, allowIconSize: group.allowIconSize) {
+                        return picked
+                    }
+                }
+            }
+        }
+
+        // 2. High-signal keyword-matched artwork in loose game/ or .rpa archives (top 24).
+        let scored = availableImagePaths.compactMap { path -> (path: String, score: Int)? in
+            guard let score = ArtworkInspector.coverFallbackScore(for: path) else { return nil }
+            return (path, score)
+        }.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending
+        }
+        for candidate in scored.prefix(24) {
+            if let picked = tryCandidate(candidate.path, allowIconSize: false) {
+                return picked
+            }
+        }
+
+        // 3. Configured (`config.window_icon`) and standard window/app icons (`allowIconSize: true`).
+        for path in scriptCovers.iconPaths + ArtworkInspector.iconCoverCandidatePaths {
+            if let picked = tryCandidate(path, allowIconSize: true) {
+                return picked
+            }
+        }
+
+        // 4. General artwork fallback under images/ across loose files then .rpa archives (capped to 40 checks).
+        var checked = 0
+        for path in looseImagePaths where path.lowercased().hasPrefix("images/") {
+            guard checked < 40 else { break }
+            guard !GalleryAssetClassifier.isLikelyUIPath(path) else { continue }
+            checked += 1
+            if let picked = tryCandidate(path, allowIconSize: false) {
+                return picked
+            }
+        }
+        for path in rpaImagePaths where path.lowercased().hasPrefix("images/") {
+            guard checked < 40 else { break }
+            guard !GalleryAssetClassifier.isLikelyUIPath(path) else { continue }
+            checked += 1
+            if let picked = tryCandidate(path, allowIconSize: false) {
+                return picked
+            }
+        }
+
         return nil
+    }
+
+    /// Re-runs cover/splash/main-menu detection for every local and SMB game without
+    /// modifying custom user-selected cover/hero images or removing offline SMB entries.
+    public func refreshAllArtwork(
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) -> ArtworkRefreshSummary {
+        var games = loadGames()
+        let total = games.count
+        var updatedCount = 0
+        var smbOfflineCount = 0
+
+        for idx in games.indices {
+            let g = games[idx]
+            progress?(Double(idx) / Double(max(1, total)), g.displayName)
+            let gDir = gameDirectory(for: g)
+            if let remote = g.remoteSource {
+                let result = SMBClient.refreshCover(
+                    source: remote,
+                    password: smbPassword(for: remote),
+                    localGameDir: gDir
+                )
+                switch result {
+                case .updated(let rel):
+                    games[idx].coverRelativePath = rel
+                    updatedCount += 1
+                case .offline:
+                    smbOfflineCount += 1
+                case .notFound:
+                    if let localRel = extractCoverIfNeeded(in: gDir, forceRefresh: false) {
+                        games[idx].coverRelativePath = localRel
+                        updatedCount += 1
+                    }
+                }
+            } else {
+                let picked = extractCoverIfNeeded(in: gDir, forceRefresh: true)
+                games[idx].coverRelativePath = picked
+                if picked != nil {
+                    updatedCount += 1
+                }
+            }
+        }
+
+        try? saveGames(games)
+        progress?(1.0, "Done")
+        return ArtworkRefreshSummary(totalGames: total, updatedCount: updatedCount, smbOfflineCount: smbOfflineCount)
+    }
+
+    /// Re-detects engine versions, game versions, sizes, save correlation keys, and
+    /// optionally display titles from `.rpy` / `.rpyc` scripts across all games.
+    public func refreshAllMetadata(
+        updateTitles: Bool,
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) -> MetadataRefreshSummary {
+        var games = loadGames()
+        let total = games.count
+        var titlesUpdated = 0
+        var versionsUpdated = 0
+        var enginesUpdated = 0
+
+        for idx in games.indices {
+            let g = games[idx]
+            progress?(Double(idx) / Double(max(1, total)), g.displayName)
+            let gDir = gameDirectory(for: g)
+            guard FileManager.default.fileExists(atPath: gDir.path) else { continue }
+
+            if let newEngine = RenPyVersionDetector.detectVersion(in: gDir)?.libraryLabel,
+               newEngine != games[idx].detectedEngineVersion {
+                games[idx].detectedEngineVersion = newEngine
+                enginesUpdated += 1
+            }
+
+            let versionFallback = g.remoteSource.map { URL(fileURLWithPath: $0.remotePath).lastPathComponent } ?? g.folderName
+            if let newVersion = RenPyVersionDetector.parseGameVersion(in: gDir, fallbackName: versionFallback),
+               newVersion != games[idx].gameVersion {
+                games[idx].gameVersion = newVersion
+                versionsUpdated += 1
+            }
+
+            games[idx].sizeBytes = computeGameSizeBytes(in: gDir, isRemote: g.remoteSource != nil)
+
+            if updateTitles,
+               let detectedTitle = RenPyVersionDetector.parseGameName(in: gDir),
+               detectedTitle != games[idx].displayName {
+                games[idx].displayName = detectedTitle
+                titlesUpdated += 1
+            }
+
+            let saveDir = saveDirectory(for: games[idx])
+            if FileManager.default.fileExists(atPath: saveDir.path) {
+                let keys = saveIdentityKeys(forGameRoot: gDir, displayName: games[idx].displayName, remoteSource: games[idx].remoteSource)
+                writeSaveMeta(for: games[idx], saveKey: keys[0], alternateKeys: Array(keys.dropFirst()))
+            }
+        }
+
+        try? saveGames(games)
+        progress?(1.0, "Done")
+        return MetadataRefreshSummary(
+            totalGames: total,
+            titlesUpdated: titlesUpdated,
+            versionsUpdated: versionsUpdated,
+            enginesUpdated: enginesUpdated
+        )
     }
 
     private func sanitizeFolderName(_ name: String) -> String {

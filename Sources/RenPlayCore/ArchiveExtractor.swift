@@ -11,6 +11,7 @@ public enum ArchiveError: Error, LocalizedError, Equatable, Sendable {
     case entryNotFound(String)
     case unsupportedArchiveFormat(String)
     case encryptedArchive
+    case wrongArchivePassword
     case extractionFailed(String)
 
     public var errorDescription: String? {
@@ -26,7 +27,9 @@ public enum ArchiveError: Error, LocalizedError, Equatable, Sendable {
         case .unsupportedArchiveFormat(let ext):
             return "Unsupported archive format: \(ext)"
         case .encryptedArchive:
-            return "Password-protected archives are not supported"
+            return "This archive is password-protected."
+        case .wrongArchivePassword:
+            return "Incorrect password for this archive."
         case .extractionFailed(let detail):
             return "Archive extraction failed: \(detail)"
         }
@@ -202,13 +205,14 @@ public enum ArchiveExtractor {
     public static func extractZip(
         at zipURL: URL,
         to destination: URL,
+        password: String? = nil,
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) throws {
         do {
-            try streamExtractWithLibarchive(at: zipURL, to: destination, apkMode: false, progress: progress)
+            try streamExtractWithLibarchive(at: zipURL, to: destination, apkMode: false, password: password, progress: progress)
         } catch let err as ArchiveError {
             switch err {
-            case .unsafePath, .encryptedArchive:
+            case .unsafePath, .encryptedArchive, .wrongArchivePassword:
                 throw err
             default:
                 if hasPKZipSignature(at: zipURL) {
@@ -224,13 +228,14 @@ public enum ArchiveExtractor {
     public static func extractRenPyAPK(
         at apkURL: URL,
         to destination: URL,
+        password: String? = nil,
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) throws {
         do {
-            try streamExtractWithLibarchive(at: apkURL, to: destination, apkMode: true, progress: progress)
+            try streamExtractWithLibarchive(at: apkURL, to: destination, apkMode: true, password: password, progress: progress)
         } catch let err as ArchiveError {
             switch err {
-            case .unsafePath, .encryptedArchive:
+            case .unsafePath, .encryptedArchive, .wrongArchivePassword:
                 throw err
             default:
                 if hasPKZipSignature(at: apkURL) {
@@ -302,6 +307,7 @@ public enum ArchiveExtractor {
     public static func extractArchive(
         at archiveURL: URL,
         to destination: URL,
+        password: String? = nil,
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) throws {
         guard isSupportedArchive(archiveURL) else {
@@ -309,14 +315,14 @@ public enum ArchiveExtractor {
         }
         let lower = archiveURL.lastPathComponent.lowercased()
         if lower.hasSuffix(".apk") {
-            try extractRenPyAPK(at: archiveURL, to: destination, progress: progress)
+            try extractRenPyAPK(at: archiveURL, to: destination, password: password, progress: progress)
             return
         }
         if lower.hasSuffix(".zip") {
-            try extractZip(at: archiveURL, to: destination, progress: progress)
+            try extractZip(at: archiveURL, to: destination, password: password, progress: progress)
             return
         }
-        try streamExtractWithLibarchive(at: archiveURL, to: destination, apkMode: false, progress: progress)
+        try streamExtractWithLibarchive(at: archiveURL, to: destination, apkMode: false, password: password, progress: progress)
     }
 
     public static func createZip(fromFiles files: [(relativePath: String, data: Data)], to destination: URL) throws {
@@ -448,6 +454,7 @@ public enum ArchiveExtractor {
         at archiveURL: URL,
         to destination: URL,
         apkMode: Bool,
+        password: String? = nil,
         progress: (@Sendable (Double, String) -> Void)?
     ) throws {
         let cbCtx = ArchiveCallbackContext(apkMode: apkMode, progress: progress)
@@ -455,15 +462,32 @@ public enum ArchiveExtractor {
         defer { unmanaged.release() }
 
         var errBuf = [CChar](repeating: 0, count: 512)
-        let rc = czlib_extract_archive(
-            archiveURL.path,
-            destination.path,
-            cArchiveTransformCallback,
-            cArchiveProgressCallback,
-            unmanaged.toOpaque(),
-            &errBuf,
-            errBuf.count
-        )
+        let rc: Int32
+        if let password, !password.isEmpty {
+            rc = password.withCString { cPass in
+                czlib_extract_archive_with_password(
+                    archiveURL.path,
+                    destination.path,
+                    cPass,
+                    cArchiveTransformCallback,
+                    cArchiveProgressCallback,
+                    unmanaged.toOpaque(),
+                    &errBuf,
+                    errBuf.count
+                )
+            }
+        } else {
+            rc = czlib_extract_archive_with_password(
+                archiveURL.path,
+                destination.path,
+                nil,
+                cArchiveTransformCallback,
+                cArchiveProgressCallback,
+                unmanaged.toOpaque(),
+                &errBuf,
+                errBuf.count
+            )
+        }
 
         if rc == CZLIB_ARCHIVE_OK {
             return
@@ -476,6 +500,9 @@ public enum ArchiveExtractor {
         }
         if rc == CZLIB_ARCHIVE_ERR_ENCRYPTED {
             throw ArchiveError.encryptedArchive
+        }
+        if rc == CZLIB_ARCHIVE_ERR_WRONG_PASSWORD {
+            throw ArchiveError.wrongArchivePassword
         }
         if hasPKZipSignature(at: archiveURL) && rc == CZLIB_ARCHIVE_ERR_FORMAT {
             throw ArchiveError.invalidZip

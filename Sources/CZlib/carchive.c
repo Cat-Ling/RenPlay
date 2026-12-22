@@ -49,6 +49,7 @@ enum {
 extern struct archive *archive_read_new(void);
 extern int archive_read_support_filter_all(struct archive *);
 extern int archive_read_support_format_all(struct archive *);
+extern int archive_read_add_passphrase(struct archive *, const char *);
 extern int archive_read_open_filename(struct archive *, const char *filename, size_t block_size);
 extern int archive_read_open(struct archive *, void *client_data, la_open_cb, la_read_cb, la_close_cb);
 extern int archive_read_next_header(struct archive *, struct archive_entry **);
@@ -72,6 +73,7 @@ static int cz_load_libarchive(char *err_buf, size_t err_cap) {
 #define sym_archive_read_new archive_read_new
 #define sym_archive_read_support_filter_all archive_read_support_filter_all
 #define sym_archive_read_support_format_all archive_read_support_format_all
+#define sym_archive_read_add_passphrase archive_read_add_passphrase
 #define sym_archive_read_open_filename archive_read_open_filename
 #define sym_archive_read_open archive_read_open
 #define sym_archive_read_next_header archive_read_next_header
@@ -91,6 +93,7 @@ static int cz_load_libarchive(char *err_buf, size_t err_cap) {
 static struct archive *(*sym_archive_read_new)(void);
 static int (*sym_archive_read_support_filter_all)(struct archive *);
 static int (*sym_archive_read_support_format_all)(struct archive *);
+static int (*sym_archive_read_add_passphrase)(struct archive *, const char *);
 static int (*sym_archive_read_open_filename)(struct archive *, const char *filename, size_t block_size);
 static int (*sym_archive_read_open)(struct archive *, void *client_data, la_open_cb, la_read_cb, la_close_cb);
 static int (*sym_archive_read_next_header)(struct archive *, struct archive_entry **);
@@ -120,6 +123,7 @@ static void cz_init_libarchive_once(void) {
     sym_archive_read_new = (struct archive *(*)(void))dlsym(h, "archive_read_new");
     sym_archive_read_support_filter_all = (int (*)(struct archive *))dlsym(h, "archive_read_support_filter_all");
     sym_archive_read_support_format_all = (int (*)(struct archive *))dlsym(h, "archive_read_support_format_all");
+    sym_archive_read_add_passphrase = (int (*)(struct archive *, const char *))dlsym(h, "archive_read_add_passphrase");
     sym_archive_read_open_filename = (int (*)(struct archive *, const char *, size_t))dlsym(h, "archive_read_open_filename");
     sym_archive_read_open = (int (*)(struct archive *, void *, la_open_cb, la_read_cb, la_close_cb))dlsym(h, "archive_read_open");
     sym_archive_read_next_header = (int (*)(struct archive *, struct archive_entry **))dlsym(h, "archive_read_next_header");
@@ -196,6 +200,11 @@ static int is_encrypted_error(const char *msg) {
     return contains_ci(msg, "passphrase") ||
            contains_ci(msg, "encrypted") ||
            contains_ci(msg, "password");
+}
+
+static int is_unsupported_encryption_error(const char *msg) {
+    return contains_ci(msg, "not supported") ||
+           contains_ci(msg, "unsupported");
 }
 
 static int mkdir_p(const char *path) {
@@ -310,6 +319,28 @@ int czlib_extract_archive(
     char *err_buf,
     size_t err_cap
 ) {
+    return czlib_extract_archive_with_password(
+        archive_path,
+        dest_dir,
+        NULL,
+        transform_cb,
+        progress_cb,
+        userdata,
+        err_buf,
+        err_cap
+    );
+}
+
+int czlib_extract_archive_with_password(
+    const char *archive_path,
+    const char *dest_dir,
+    const char *password,
+    czlib_path_transform_fn transform_cb,
+    czlib_progress_fn progress_cb,
+    void *userdata,
+    char *err_buf,
+    size_t err_cap
+) {
     if (!archive_path || !dest_dir) {
         set_err(err_buf, err_cap, "Missing archive or destination path");
         return CZLIB_ARCHIVE_ERR_OPEN;
@@ -354,6 +385,12 @@ int czlib_extract_archive(
     sym_archive_read_support_filter_all(a);
     sym_archive_read_support_format_all(a);
 
+    int has_password = (password != NULL && password[0] != '\0') ? 1 : 0;
+    int saw_encrypted = 0;
+    if (has_password && sym_archive_read_add_passphrase != NULL) {
+        sym_archive_read_add_passphrase(a, password);
+    }
+
     zstd_stream_ctx_t *zctx = NULL;
     int open_rc;
     if (use_zstd_wrapper) {
@@ -378,8 +415,17 @@ int czlib_extract_archive(
 
     if (open_rc != CZ_ARCHIVE_OK) {
         const char *msg = sym_archive_error_string(a);
-        set_err(err_buf, err_cap, msg ? msg : "Failed to open archive");
-        int code = is_encrypted_error(msg) ? CZLIB_ARCHIVE_ERR_ENCRYPTED : CZLIB_ARCHIVE_ERR_FORMAT;
+        int code;
+        if (is_unsupported_encryption_error(msg) && is_encrypted_error(msg)) {
+            set_err(err_buf, err_cap, "This archive uses an encryption format not supported by the system archive library.");
+            code = CZLIB_ARCHIVE_ERR_FORMAT;
+        } else if (is_encrypted_error(msg)) {
+            set_err(err_buf, err_cap, has_password ? "Incorrect password for this archive." : "This archive is password-protected.");
+            code = has_password ? CZLIB_ARCHIVE_ERR_WRONG_PASSWORD : CZLIB_ARCHIVE_ERR_ENCRYPTED;
+        } else {
+            set_err(err_buf, err_cap, msg ? msg : "Failed to open archive");
+            code = CZLIB_ARCHIVE_ERR_FORMAT;
+        }
         sym_archive_read_free(a);
         return code;
     }
@@ -400,15 +446,26 @@ int czlib_extract_archive(
         }
         if (r < CZ_ARCHIVE_WARN) {
             const char *msg = sym_archive_error_string(a);
-            set_err(err_buf, err_cap, msg ? msg : "Corrupt or unsupported archive header");
-            final_status = is_encrypted_error(msg) ? CZLIB_ARCHIVE_ERR_ENCRYPTED : CZLIB_ARCHIVE_ERR_FORMAT;
+            if (is_unsupported_encryption_error(msg) && (saw_encrypted || is_encrypted_error(msg))) {
+                set_err(err_buf, err_cap, "This archive uses an encryption format not supported by the system archive library.");
+                final_status = CZLIB_ARCHIVE_ERR_FORMAT;
+            } else if (is_encrypted_error(msg) || (saw_encrypted && has_password)) {
+                set_err(err_buf, err_cap, has_password ? "Incorrect password for this archive." : "This archive is password-protected.");
+                final_status = has_password ? CZLIB_ARCHIVE_ERR_WRONG_PASSWORD : CZLIB_ARCHIVE_ERR_ENCRYPTED;
+            } else {
+                set_err(err_buf, err_cap, msg ? msg : "Corrupt or unsupported archive header");
+                final_status = CZLIB_ARCHIVE_ERR_FORMAT;
+            }
             break;
         }
 
         if (sym_archive_entry_is_encrypted(entry) != 0 || sym_archive_read_has_encrypted_entries(a) > 0) {
-            set_err(err_buf, err_cap, "Password-protected archives are not supported");
-            final_status = CZLIB_ARCHIVE_ERR_ENCRYPTED;
-            break;
+            saw_encrypted = 1;
+            if (!has_password) {
+                set_err(err_buf, err_cap, "This archive is password-protected.");
+                final_status = CZLIB_ARCHIVE_ERR_ENCRYPTED;
+                break;
+            }
         }
 
         mode_t ftype = sym_archive_entry_filetype(entry);
@@ -499,8 +556,16 @@ int czlib_extract_archive(
                 }
                 if (dr < CZ_ARCHIVE_WARN) {
                     const char *msg = sym_archive_error_string(a);
-                    set_err(err_buf, err_cap, msg ? msg : "Failed to decompress archive entry");
-                    final_status = is_encrypted_error(msg) ? CZLIB_ARCHIVE_ERR_ENCRYPTED : CZLIB_ARCHIVE_ERR_FORMAT;
+                    if (is_unsupported_encryption_error(msg) && (saw_encrypted || is_encrypted_error(msg))) {
+                        set_err(err_buf, err_cap, "This archive uses an encryption format not supported by the system archive library.");
+                        final_status = CZLIB_ARCHIVE_ERR_FORMAT;
+                    } else if (is_encrypted_error(msg) || (saw_encrypted && has_password)) {
+                        set_err(err_buf, err_cap, has_password ? "Incorrect password for this archive." : "This archive is password-protected.");
+                        final_status = has_password ? CZLIB_ARCHIVE_ERR_WRONG_PASSWORD : CZLIB_ARCHIVE_ERR_ENCRYPTED;
+                    } else {
+                        set_err(err_buf, err_cap, msg ? msg : "Failed to decompress archive entry");
+                        final_status = CZLIB_ARCHIVE_ERR_FORMAT;
+                    }
                     break;
                 }
                 if (bsize > 0 && block) {

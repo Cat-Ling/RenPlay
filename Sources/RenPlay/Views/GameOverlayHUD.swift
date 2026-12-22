@@ -1036,7 +1036,7 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
         }, for: .valueChanged)
         modalBody.addArrangedSubview(makeLabeledRow("Mouse Speed", control: speedSlider))
 
-        let shotSeg = UISegmentedControl(items: ["Files", "Photos", "Both"])
+        let shotSeg = UISegmentedControl(items: ["Documents", "Photos", "Both"])
         shotSeg.selectedSegmentIndex = min(max(screenshotDestMode, 0), 2)
         shotSeg.addAction(UIAction { [weak self, weak shotSeg] _ in
             guard let self, let shotSeg else { return }
@@ -1270,8 +1270,13 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
 
     private func toggleVirtualMouse() {
         isMouseEnabled.toggle()
-        if isMouseEnabled && isHUDExpanded {
-            isHUDExpanded = false
+        if isMouseEnabled {
+            if isHUDExpanded {
+                isHUDExpanded = false
+            }
+            renplay_send_virtual_mouse(Float(cursorNormPoint.x), Float(cursorNormPoint.y), 0, 0)
+        } else {
+            renplay_send_virtual_mouse(0, 0, 0, 3)
         }
         updateVisibility()
         layoutAllFrames()
@@ -1510,9 +1515,11 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
             let t = recognizer.translation(in: view)
             let nx = min(max((mousePanStart.x + t.x * mouseSpeed) / bounds.width, 0), 1)
             let ny = min(max((mousePanStart.y + t.y * mouseSpeed) / bounds.height, 0), 1)
-            cursorNormPoint = CGPoint(x: nx, y: ny)
-            layoutCursorFrame()
-            renplay_send_virtual_mouse(Float(nx), Float(ny), 0, 0)
+            if nx != cursorNormPoint.x || ny != cursorNormPoint.y {
+                cursorNormPoint = CGPoint(x: nx, y: ny)
+                layoutCursorFrame()
+                renplay_send_virtual_mouse(Float(nx), Float(ny), 0, 0)
+            }
         default:
             break
         }
@@ -1615,8 +1622,14 @@ private final class GameOverlayViewController: UIViewController, UITableViewData
                 if audio > 0 { parts.append("\(audio) audio") }
                 if galleries > 0 { parts.append("\(galleries) galleries") }
                 if flags > 0 { parts.append("\(flags) flags") }
-                galleryStatusLabel?.text = "Unlocked " + parts.joined(separator: ", ")
-                galleryStatusLabel?.textColor = .systemGreen
+                let warnings = dict["warnings"] as? [String] ?? []
+                var text = "Unlocked " + parts.joined(separator: ", ")
+                if !warnings.isEmpty {
+                    text += "\n" + warnings.joined(separator: "\n")
+                }
+                galleryStatusLabel?.numberOfLines = 0
+                galleryStatusLabel?.text = text
+                galleryStatusLabel?.textColor = warnings.isEmpty ? .systemGreen : .systemOrange
             } else {
                 galleryStatusLabel?.text = (dict["error"] as? String) ?? "Failed to unlock"
                 galleryStatusLabel?.textColor = .systemRed

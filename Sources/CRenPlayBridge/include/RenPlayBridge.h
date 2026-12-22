@@ -126,6 +126,9 @@ const char *renplay_get_log_file_path(void);
 // Returns 1 if an active SDL_uikitwindow is currently visible in the foreground scene, 0 otherwise.
 int renplay_has_sdl_window(void);
 
+// Returns 1 once Ren'Py's periodic callback confirms the engine is rendering, 0 otherwise.
+int renplay_is_engine_ready(void);
+
 // Configures a persistent SMB2/SMB3 share mount for zero-download in-game streaming.
 int renplay_configure_smb_mount(
     const char *host,
@@ -163,6 +166,7 @@ void renplay_bridge_post_rpc_reply(const char *jsonUTF8);
 int renplay_bridge_get_screenshot_mode(void);
 void renplay_bridge_on_screenshot_saved(const char *filePath, int deleteAfterSave);
 int renplay_bridge_should_suppress_touch_mouse(void);
+void renplay_bridge_notify_engine_ready(void);
 
 #ifdef __cplusplus
 }

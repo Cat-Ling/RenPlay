@@ -7,4 +7,6 @@ xtool/
 DerivedData/
 BundleResources/Frameworks/
 BundleResources/Engines/
+BundleResources/TheQuestionDemo.zip
 tmp_engines/
+.bsp/

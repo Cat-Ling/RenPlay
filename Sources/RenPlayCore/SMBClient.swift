@@ -7,12 +7,33 @@ import Foundation
 import Security
 #endif
 
+public enum SMBRecoveryKind: Sendable, Equatable {
+    case none
+    case retryOrEditSource
+    case syncScripts
+}
+
 public enum SMBError: Error, LocalizedError, Sendable {
     case invalidConfiguration(String)
     case connectionFailed(String)
     case operationFailed(String)
     case remoteNotRenPyGame
     case pathTraversal(String)
+    case remotePathMissing(host: String, share: String, path: String)
+    case remotePathUnavailableOrEmpty(host: String, share: String, path: String)
+    case missingLocalIndex
+    case remoteAssetsOutOfSync(missingPath: String)
+
+    public var suggestedRecovery: SMBRecoveryKind {
+        switch self {
+        case .missingLocalIndex, .remoteAssetsOutOfSync:
+            return .syncScripts
+        case .connectionFailed, .remotePathMissing, .remotePathUnavailableOrEmpty, .operationFailed:
+            return .retryOrEditSource
+        case .invalidConfiguration, .remoteNotRenPyGame, .pathTraversal:
+            return .none
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -26,6 +47,16 @@ public enum SMBError: Error, LocalizedError, Sendable {
             return "The selected remote folder does not appear to contain a Ren'Py game."
         case .pathTraversal(let path):
             return "Blocked unsafe SMB path: \(path)"
+        case .remotePathMissing(let host, let share, let path):
+            let loc = path.isEmpty ? "smb://\(host)/\(share)" : "smb://\(host)/\(share)/\(path)"
+            return "Game folder not found at \(loc). The shared drive may be disconnected or the folder may have moved. Your game listing has been kept."
+        case .remotePathUnavailableOrEmpty(let host, let share, let path):
+            let loc = path.isEmpty ? "smb://\(host)/\(share)" : "smb://\(host)/\(share)/\(path)"
+            return "Game folder at \(loc) is empty or no longer contains Ren'Py files. If this is an external drive, reconnect it and try again. Your game listing has been kept."
+        case .missingLocalIndex:
+            return "Local SMB script index (.renplay_smb_index.tsv) is missing. Tap Sync Scripts to rebuild it. Your game listing has been kept."
+        case .remoteAssetsOutOfSync(let missingPath):
+            return "Remote game file '\(missingPath)' could not be found on the SMB share. The game may have been updated or moved. Tap Sync Scripts to refresh the index, or Edit SMB Source if the path changed."
         }
     }
 }
@@ -267,17 +298,46 @@ public final class SMBCredentialStore: @unchecked Sendable {
     }
 }
 
+public enum SMBCoverRefreshResult: Sendable, Equatable {
+    case updated(String)
+    case notFound
+    case offline
+}
+
 public enum SMBClient {
     private static let scriptExtensions: Set<String> = [
         "rpy", "rpyc", "rpym", "rpymc", "rpyb", "py", "rpe",
     ]
-    private static let coverCandidatePaths: [String] = [
-        "gui/main_menu.png",
-        "gui/game_menu.png",
-        "gui/window_icon.png",
-        "images/bg.png",
-        "gui/main_menu.jpg",
-    ]
+    private static let coverPriorityByPath: [String: (rank: Int, allowIconSize: Bool)] = {
+        var map: [String: (Int, Bool)] = [:]
+        var rank = 0
+        for group in ArtworkInspector.coverCandidateGroups where !group.isGameRootRelative {
+            for path in group.paths {
+                let key = path.lowercased()
+                if map[key] == nil {
+                    map[key] = (rank, group.allowIconSize)
+                    rank += 1
+                }
+            }
+        }
+        return map
+    }()
+    private static let iconRankThreshold: Int = {
+        var threshold = Int.max
+        for (path, info) in coverPriorityByPath where info.allowIconSize {
+            if info.rank < threshold { threshold = info.rank }
+        }
+        return threshold
+    }()
+    private static let rootSplashNames: Set<String> = {
+        var set = Set<String>()
+        for group in ArtworkInspector.coverCandidateGroups where group.isGameRootRelative {
+            for path in group.paths {
+                set.insert(path.lowercased())
+            }
+        }
+        return set
+    }()
     private static let maxSyncedScriptBytes = 32 * 1024 * 1024
     private static let maxExtractedRPAScriptBytes = 16 * 1024 * 1024
     private static let maxCoverBytes = 16 * 1024 * 1024
@@ -366,6 +426,16 @@ public enum SMBClient {
         var seenLogicalLower = Set<String>()
         var rpaFiles: [(rpaRelFromGameRoot: String, smbFullRel: String, size: UInt64)] = []
         var coverData: Data?
+        var coverRank = Int.max
+
+        func considerCover(_ data: Data?, rank: Int, allowIconSize: Bool) {
+            guard let data, rank < coverRank,
+                  ArtworkInspector.isUsableArtwork(data, allowIconSize: allowIconSize) else {
+                return
+            }
+            coverData = data
+            coverRank = rank
+        }
 
         func joinSMB(_ base: String, _ rel: String) -> String {
             let a = normalizeRelativePath(base)
@@ -393,6 +463,14 @@ public enum SMBClient {
                 let localRenpyDir = localGameDir.appendingPathComponent("renpy", isDirectory: true)
                 try fm.createDirectory(at: localRenpyDir, withIntermediateDirectories: true)
                 try data.write(to: localRenpyDir.appendingPathComponent(file.name), options: .atomic)
+            }
+        }
+
+        // Check root-level splash images (outside game/) as a fallback cover source.
+        for item in rootItems where !item.isDirectory && Self.rootSplashNames.contains(item.name.lowercased()) && item.size <= UInt64(Self.maxCoverBytes) {
+            let rootRank = 10_000
+            if rootRank < coverRank, let data = try? readWholeFile(on: conn, relPath: item.relativePath, maxBytes: Self.maxCoverBytes) {
+                considerCover(data, rank: rootRank, allowIconSize: false)
             }
         }
 
@@ -449,6 +527,14 @@ public enum SMBClient {
             }
         }
 
+        let renpyContentExts: Set<String> = ["rpy", "rpyc", "rpym", "rpymc", "rpyb", "rpe"]
+        let hasRenPyContent = !rpaFiles.isEmpty || collectedLoose.contains {
+            renpyContentExts.contains(URL(fileURLWithPath: $0.logical).pathExtension.lowercased())
+        }
+        guard hasRenPyContent else {
+            throw SMBError.remoteNotRenPyGame
+        }
+
         let hintURL = localGameDir.appendingPathComponent(RenPyVersionDetector.remoteHintFileName)
         try? fm.removeItem(at: hintURL)
         if let remoteMajor {
@@ -481,15 +567,22 @@ public enum SMBClient {
                         )
                     )
                 }
-                if coverData == nil && Self.coverCandidatePaths.contains(lowerName) && file.size <= UInt64(Self.maxCoverBytes) {
-                    coverData = try? readWholeFile(on: conn, relPath: file.smbFullRel, maxBytes: Self.maxCoverBytes)
+                if let cand = Self.coverPriorityByPath[lowerName],
+                   cand.rank < coverRank,
+                   file.size <= UInt64(Self.maxCoverBytes),
+                   let data = try? readWholeFile(on: conn, relPath: file.smbFullRel, maxBytes: Self.maxCoverBytes) {
+                    considerCover(data, rank: cand.rank, allowIconSize: cand.allowIconSize)
                 }
             }
         }
 
         // Index remote .rpa archives in reverse alphabetical order so patch archives shadow base archives.
         rpaFiles.sort { $0.rpaRelFromGameRoot > $1.rpaRelFromGameRoot }
+        var rpaFullRelByRel: [String: String] = [:]
+        var rpaSizeByRel: [String: UInt64] = [:]
         for rpa in rpaFiles {
+            rpaFullRelByRel[rpa.rpaRelFromGameRoot] = rpa.smbFullRel
+            rpaSizeByRel[rpa.rpaRelFromGameRoot] = rpa.size
             doneWork += 4
             progress?(0.65 + 0.3 * min(1.0, Double(doneWork) / Double(totalWork)), "Indexing \(URL(fileURLWithPath: rpa.rpaRelFromGameRoot).lastPathComponent)...")
             let (_, entries) = try RPAArchive.parseIndex(fileSize: rpa.size) { offset, count in
@@ -504,7 +597,7 @@ public enum SMBClient {
                 let lowerLogical = normLogical.lowercased()
                 let ext = URL(fileURLWithPath: normLogical).pathExtension.lowercased()
                 let isScript = Self.scriptExtensions.contains(ext) || lowerLogical.hasSuffix(".rpe.py")
-                let totalBytes = segments.reduce(UInt64(0)) { $0 + $1.length }
+                let totalBytes = segments.reduce(UInt64(0)) { acc, seg in let (sum, ovf) = acc.addingReportingOverflow(seg.length); return ovf ? UInt64.max : sum }
 
                 if isScript && totalBytes <= UInt64(Self.maxExtractedRPAScriptBytes) {
                     let localDest = try safeResolve(baseDir: localScriptGameDir, relativePath: normLogical)
@@ -528,10 +621,102 @@ public enum SMBClient {
                     )
                 }
 
-                if coverData == nil && Self.coverCandidatePaths.contains(lowerLogical) && totalBytes <= UInt64(Self.maxCoverBytes) {
-                    coverData = try? RPAArchive.assembleEntry(segments: segments, fileSize: rpa.size) { off, cnt in
-                        try preadSlice(on: conn, relPath: rpa.smbFullRel, offset: off, count: cnt)
-                    }
+                if let cand = Self.coverPriorityByPath[lowerLogical],
+                   cand.rank < coverRank,
+                   totalBytes <= UInt64(Self.maxCoverBytes),
+                   let data = try? RPAArchive.assembleEntry(segments: segments, fileSize: rpa.size, readSlice: { off, cnt in
+                       try preadSlice(on: conn, relPath: rpa.smbFullRel, offset: off, count: cnt)
+                   }) {
+                    considerCover(data, rank: cand.rank, allowIconSize: cand.allowIconSize)
+                }
+            }
+        }
+
+        // Script-driven cover detection & RPA/manifest fallbacks using synced .rpy scripts.
+        let scriptCovers = ArtworkInspector.discoverScriptCoverCandidates(inGameDir: localScriptGameDir)
+        let manifestByLower = Dictionary(
+            manifestEntries.map { (normalizeRelativePath($0.logicalPath).lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let manifestPaths = manifestEntries.map(\.logicalPath)
+
+        func readManifestBytes(_ entry: SMBIndexEntry) -> Data? {
+            guard entry.totalSize <= UInt64(Self.maxCoverBytes) else { return nil }
+            switch entry.backing {
+            case .loose(let smbRelPath, let size):
+                guard size <= UInt64(Self.maxCoverBytes) else { return nil }
+                return try? readWholeFile(on: conn, relPath: joinSMB(cleanRoot, smbRelPath), maxBytes: Self.maxCoverBytes)
+            case .rpa(let rpaRelPath, let segments):
+                guard let fullRel = rpaFullRelByRel[rpaRelPath],
+                      let archiveSize = rpaSizeByRel[rpaRelPath] else {
+                    return nil
+                }
+                return try? RPAArchive.assembleEntry(segments: segments, fileSize: archiveSize) { off, cnt in
+                    try preadSlice(on: conn, relPath: fullRel, offset: off, count: cnt)
+                }
+            }
+        }
+
+        // Priority 0: Script-referenced main menu / splashscreen artwork overrides standard candidates.
+        let autoMatches = ArtworkInspector.autoImageMatches(
+            forTags: scriptCovers.imageTags,
+            availablePaths: manifestPaths
+        )
+        for candidate in scriptCovers.primaryPaths + autoMatches {
+            let key = normalizeRelativePath(candidate).lowercased()
+            if let entry = manifestByLower[key],
+               let data = readManifestBytes(entry),
+               ArtworkInspector.isUsableArtwork(data, allowIconSize: false) {
+                considerCover(data, rank: -1, allowIconSize: false)
+                break
+            }
+        }
+
+        // Priority 2: High-signal keyword-matched artwork if no non-icon cover was found.
+        if coverData == nil || coverRank >= Self.iconRankThreshold {
+            let scored = manifestEntries.compactMap { entry -> (entry: SMBIndexEntry, score: Int)? in
+                guard let score = ArtworkInspector.coverFallbackScore(for: entry.logicalPath) else { return nil }
+                return (entry, score)
+            }.sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.entry.logicalPath.localizedStandardCompare(rhs.entry.logicalPath) == .orderedAscending
+            }
+            for item in scored.prefix(12) {
+                if let data = readManifestBytes(item.entry),
+                   ArtworkInspector.isUsableArtwork(data, allowIconSize: false) {
+                    considerCover(data, rank: min(coverRank, Self.iconRankThreshold) - 1, allowIconSize: false)
+                    break
+                }
+            }
+        }
+
+        // Priority 3: Script config.window_icon if still no cover.
+        if coverData == nil {
+            for iconPath in scriptCovers.iconPaths {
+                let key = normalizeRelativePath(iconPath).lowercased()
+                if let entry = manifestByLower[key],
+                   let data = readManifestBytes(entry),
+                   ArtworkInspector.isUsableArtwork(data, allowIconSize: true) {
+                    considerCover(data, rank: Self.iconRankThreshold, allowIconSize: true)
+                    break
+                }
+            }
+        }
+
+        // Priority 4: General non-UI images/ fallback if still no cover.
+        if coverData == nil {
+            var checked = 0
+            for entry in manifestEntries where checked < 12 {
+                let lower = entry.logicalPath.lowercased()
+                guard lower.hasPrefix("images/") else { continue }
+                let ext = URL(fileURLWithPath: lower).pathExtension
+                guard ["png", "jpg", "jpeg", "webp"].contains(ext) else { continue }
+                guard !GalleryAssetClassifier.isLikelyUIPath(entry.logicalPath) else { continue }
+                checked += 1
+                if let data = readManifestBytes(entry),
+                   ArtworkInspector.isUsableArtwork(data, allowIconSize: false) {
+                    considerCover(data, rank: Int.max - 1, allowIconSize: false)
+                    break
                 }
             }
         }
@@ -543,9 +728,109 @@ public enum SMBClient {
         let manifestText = SMBIndexManifest(entries: manifestEntries).serialize()
         let manifestURL = localGameDir.appendingPathComponent(SMBIndexManifest.manifestFileName)
         try manifestText.write(to: manifestURL, atomically: true, encoding: .utf8)
+        GalleryIndexCache.invalidate(for: localGameDir)
 
         progress?(1.0, "Ready to stream")
         return hasGameSubdir ? cleanRoot : (cleanRoot.isEmpty ? "" : cleanRoot)
+    }
+
+    /// Picks up to `limit` unique share-relative backing paths (relative to the
+    /// game root), preferring `.rpa` archive paths first for fast pre-launch checks.
+    public static func sampleBackingPaths(from manifest: SMBIndexManifest, limit: Int = 3) -> [String] {
+        guard limit > 0 else { return [] }
+        var rpaPaths: [String] = []
+        var loosePaths: [String] = []
+        var seen = Set<String>()
+
+        for entry in manifest.entries {
+            let rel: String
+            let isRPA: Bool
+            switch entry.backing {
+            case .rpa(let rpaRelPath, _):
+                rel = normalizeRelativePath(rpaRelPath)
+                isRPA = true
+            case .loose(let smbRelPath, _):
+                rel = normalizeRelativePath(smbRelPath)
+                isRPA = false
+            }
+            guard !rel.isEmpty else { continue }
+            let key = rel.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            if isRPA {
+                rpaPaths.append(rel)
+                if rpaPaths.count >= limit {
+                    return rpaPaths
+                }
+            } else {
+                loosePaths.append(rel)
+            }
+        }
+
+        var selected = rpaPaths
+        for path in loosePaths where selected.count < limit {
+            selected.append(path)
+        }
+        return selected
+    }
+
+    public static func verifyRemoteGameAccessible(
+        source: SMBGameSource,
+        password: String,
+        localGameDir: URL
+    ) throws {
+        let host = source.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let share = source.share.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, !share.isEmpty else {
+            throw SMBError.invalidConfiguration("SMB host or share name is empty.")
+        }
+
+        let manifestURL = localGameDir.appendingPathComponent(SMBIndexManifest.manifestFileName)
+        guard let manifestText = try? String(contentsOf: manifestURL, encoding: .utf8) else {
+            throw SMBError.missingLocalIndex
+        }
+
+        let server = SMBServerProfile(
+            id: source.serverID,
+            displayName: host,
+            host: host,
+            port: source.port,
+            username: source.username,
+            domain: source.domain,
+            isGuest: source.isGuest
+        )
+        let conn = try openConnection(server: server, password: password, share: share)
+        defer { csmb_disconnect(conn) }
+
+        let base = normalizeRelativePath(source.remotePath)
+        let items: [SMBRemoteItem]
+        do {
+            items = try listDirectory(on: conn, path: base)
+        } catch {
+            let msg = error.localizedDescription.lowercased()
+            if msg.contains("not found") || msg.contains("no such file") || msg.contains("path") {
+                throw SMBError.remotePathMissing(host: host, share: share, path: base)
+            }
+            throw error
+        }
+
+        guard !items.isEmpty, looksLikeRenPyGame(items: items) else {
+            throw SMBError.remotePathUnavailableOrEmpty(host: host, share: share, path: base)
+        }
+
+        let manifest = SMBIndexManifest.parse(manifestText)
+        let samples = sampleBackingPaths(from: manifest, limit: 3)
+        for rel in samples {
+            let fullRel = base.isEmpty ? rel : "\(base)/\(rel)"
+            var fileSize: UInt64 = 0
+            var isDir: Int32 = 0
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let rc = fullRel.withCString { cPath in
+                csmb_conn_stat(conn, cPath, &fileSize, &isDir, &errBuf, errBuf.count)
+            }
+            if rc < 0 || isDir != 0 || (rel.lowercased().hasSuffix(".rpa") && fileSize == 0) {
+                throw SMBError.remoteAssetsOutOfSync(missingPath: rel)
+            }
+        }
     }
 
     public static func readManifestEntry(
@@ -588,6 +873,287 @@ public enum SMBClient {
                 try preadSlice(on: conn, relPath: fullRPA, offset: off, count: count)
             }
         }
+    }
+
+    public static func downloadFile(
+        server: SMBServerProfile,
+        password: String,
+        share: String,
+        remotePath: String,
+        to destinationURL: URL,
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) throws {
+        let conn = try openConnection(server: server, password: password, share: share)
+        defer { csmb_disconnect(conn) }
+
+        let clean = normalizeRelativePath(remotePath)
+        var fileSize: UInt64 = 0
+        var isDir: Int32 = 0
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let rc = clean.withCString { cPath in
+            csmb_conn_stat(conn, cPath, &fileSize, &isDir, &errBuf, errBuf.count)
+        }
+        if rc < 0 {
+            throw SMBError.operationFailed(decodeError(errBuf, fallback: "Remote file could not be accessed."))
+        }
+        guard isDir == 0 else {
+            throw SMBError.invalidConfiguration("Selected SMB path is a folder, not a file.")
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        _ = fm.createFile(atPath: destinationURL.path, contents: nil)
+        let outHandle = try FileHandle(forWritingTo: destinationURL)
+        defer { try? outHandle.close() }
+
+        let fileName = URL(fileURLWithPath: clean).lastPathComponent
+        let chunkSize: UInt64 = 512 * 1024
+        var offset: UInt64 = 0
+        while offset < fileSize {
+            let want = Int(min(chunkSize, fileSize - offset))
+            let chunk = try preadSlice(on: conn, relPath: clean, offset: offset, count: want)
+            guard !chunk.isEmpty else {
+                throw SMBError.operationFailed("Unexpected EOF while downloading \(fileName).")
+            }
+            try outHandle.write(contentsOf: chunk)
+            offset += UInt64(chunk.count)
+            progress?(Double(offset) / Double(max(1, fileSize)), "Downloading \(fileName)...")
+        }
+        progress?(1.0, "Downloaded \(fileName)")
+    }
+
+    public static func downloadManifestEntryToFile(
+        _ entry: SMBIndexEntry,
+        source: SMBGameSource,
+        password: String,
+        to destinationURL: URL,
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) throws {
+        let server = SMBServerProfile(
+            id: source.serverID,
+            displayName: source.host,
+            host: source.host,
+            port: source.port,
+            username: source.username,
+            domain: source.domain,
+            isGuest: source.isGuest
+        )
+        let conn = try openConnection(server: server, password: password, share: source.share)
+        defer { csmb_disconnect(conn) }
+
+        let base = normalizeRelativePath(source.remotePath)
+        func fullSMBPath(_ gameRel: String) -> String {
+            base.isEmpty ? normalizeRelativePath(gameRel) : "\(base)/\(normalizeRelativePath(gameRel))"
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        _ = fm.createFile(atPath: destinationURL.path, contents: nil)
+        let outHandle = try FileHandle(forWritingTo: destinationURL)
+        defer { try? outHandle.close() }
+
+        let chunkSize: UInt64 = 512 * 1024
+        let displayName = URL(fileURLWithPath: entry.logicalPath).lastPathComponent
+
+        switch entry.backing {
+        case .loose(let smbRelPath, let expectedSize):
+            let remoteRel = fullSMBPath(smbRelPath)
+            let total = max(1, expectedSize)
+            var offset: UInt64 = 0
+            while offset < expectedSize {
+                let want = Int(min(chunkSize, expectedSize - offset))
+                let chunk = try preadSlice(on: conn, relPath: remoteRel, offset: offset, count: want)
+                guard !chunk.isEmpty else {
+                    throw SMBError.operationFailed("Unexpected EOF while streaming \(displayName).")
+                }
+                try outHandle.write(contentsOf: chunk)
+                offset += UInt64(chunk.count)
+                progress?(Double(offset) / Double(total), "Streaming \(displayName)...")
+            }
+        case .rpa(let rpaRelPath, let segments):
+            let fullRPA = fullSMBPath(rpaRelPath)
+            let totalBytes = max(1, entry.totalSize)
+            var written: UInt64 = 0
+            for seg in segments {
+                if !seg.prefix.isEmpty {
+                    try outHandle.write(contentsOf: seg.prefix)
+                    written += UInt64(seg.prefix.count)
+                }
+                guard UInt64(seg.prefix.count) <= seg.length else {
+                    throw RPAError.corruptIndex
+                }
+                let bodyLen = seg.length - UInt64(seg.prefix.count)
+                var relOffset: UInt64 = 0
+                while relOffset < bodyLen {
+                    let want = Int(min(chunkSize, bodyLen - relOffset))
+                    let chunk = try preadSlice(on: conn, relPath: fullRPA, offset: seg.offset + relOffset, count: want)
+                    guard !chunk.isEmpty else {
+                        throw SMBError.operationFailed("Unexpected EOF while streaming \(displayName).")
+                    }
+                    try outHandle.write(contentsOf: chunk)
+                    relOffset += UInt64(chunk.count)
+                    written += UInt64(chunk.count)
+                    progress?(min(1.0, Double(written) / Double(totalBytes)), "Streaming \(displayName)...")
+                }
+            }
+        }
+        progress?(1.0, "Ready")
+    }
+
+    public static func refreshCover(
+        source: SMBGameSource,
+        password: String,
+        localGameDir: URL
+    ) -> SMBCoverRefreshResult {
+        let manifestURL = localGameDir.appendingPathComponent(SMBIndexManifest.manifestFileName)
+        guard let manifestText = try? String(contentsOf: manifestURL, encoding: .utf8) else {
+            return .notFound
+        }
+
+        let server = SMBServerProfile(
+            id: source.serverID,
+            displayName: source.host,
+            host: source.host,
+            port: source.port,
+            username: source.username,
+            domain: source.domain,
+            isGuest: source.isGuest
+        )
+        guard let conn = try? openConnection(server: server, password: password, share: source.share) else {
+            return .offline
+        }
+        defer { csmb_disconnect(conn) }
+
+        let base = normalizeRelativePath(source.remotePath)
+        func fullSMBPath(_ rel: String) -> String {
+            let clean = normalizeRelativePath(rel)
+            if base.isEmpty { return clean }
+            if clean.isEmpty { return base }
+            return "\(base)/\(clean)"
+        }
+
+        let manifest = SMBIndexManifest.parse(manifestText)
+        let manifestByLower = Dictionary(
+            manifest.entries.map { (normalizeRelativePath($0.logicalPath).lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let manifestPaths = manifest.entries.map(\.logicalPath)
+
+        var rpaSizeCache: [String: UInt64] = [:]
+        func readEntry(_ entry: SMBIndexEntry) -> Data? {
+            guard entry.totalSize <= UInt64(Self.maxCoverBytes) else { return nil }
+            switch entry.backing {
+            case .loose(let smbRelPath, let size):
+                guard size <= UInt64(Self.maxCoverBytes) else { return nil }
+                return try? readWholeFile(on: conn, relPath: fullSMBPath(smbRelPath), maxBytes: Self.maxCoverBytes)
+            case .rpa(let rpaRelPath, let segments):
+                let fullRPA = fullSMBPath(rpaRelPath)
+                let archiveSize: UInt64
+                if let cached = rpaSizeCache[fullRPA] {
+                    archiveSize = cached
+                } else {
+                    var sz: UInt64 = 0
+                    var isDir: Int32 = 0
+                    var errBuf = [CChar](repeating: 0, count: 512)
+                    let rc = fullRPA.withCString { cPath in
+                        csmb_conn_stat(conn, cPath, &sz, &isDir, &errBuf, errBuf.count)
+                    }
+                    guard rc >= 0, isDir == 0, sz > 0 else { return nil }
+                    rpaSizeCache[fullRPA] = sz
+                    archiveSize = sz
+                }
+                return try? RPAArchive.assembleEntry(segments: segments, fileSize: archiveSize) { off, count in
+                    try preadSlice(on: conn, relPath: fullRPA, offset: off, count: count)
+                }
+            }
+        }
+
+        func commitCover(_ data: Data) -> SMBCoverRefreshResult {
+            let dest = localGameDir.appendingPathComponent(".renplay_cover.png")
+            if (try? data.write(to: dest, options: .atomic)) != nil {
+                return .updated(".renplay_cover.png")
+            }
+            return .notFound
+        }
+
+        // Priority 0: Script-referenced main menu / splashscreen artwork.
+        let localScriptGameDir = localGameDir.appendingPathComponent("game", isDirectory: true)
+        let scriptCovers = ArtworkInspector.discoverScriptCoverCandidates(inGameDir: localScriptGameDir)
+        let autoMatches = ArtworkInspector.autoImageMatches(
+            forTags: scriptCovers.imageTags,
+            availablePaths: manifestPaths
+        )
+        for candidate in scriptCovers.primaryPaths + autoMatches {
+            let key = normalizeRelativePath(candidate).lowercased()
+            if let entry = manifestByLower[key],
+               let data = readEntry(entry),
+               ArtworkInspector.isUsableArtwork(data, allowIconSize: false) {
+                return commitCover(data)
+            }
+        }
+
+        // Priority 1: Standard Ren'Py cover/splash filenames (game-relative and root-level presplash.*).
+        for group in ArtworkInspector.primaryCoverCandidateGroups {
+            if group.isGameRootRelative {
+                for rel in group.paths {
+                    if let data = try? readWholeFile(on: conn, relPath: fullSMBPath(rel), maxBytes: Self.maxCoverBytes),
+                       ArtworkInspector.isUsableArtwork(data, allowIconSize: group.allowIconSize) {
+                        return commitCover(data)
+                    }
+                }
+            } else {
+                for rel in group.paths {
+                    let key = normalizeRelativePath(rel).lowercased()
+                    if let entry = manifestByLower[key],
+                       let data = readEntry(entry),
+                       ArtworkInspector.isUsableArtwork(data, allowIconSize: group.allowIconSize) {
+                        return commitCover(data)
+                    }
+                }
+            }
+        }
+
+        // Priority 2: Top 12 keyword-matched artwork candidates.
+        let scored = manifest.entries.compactMap { entry -> (entry: SMBIndexEntry, score: Int)? in
+            guard let score = ArtworkInspector.coverFallbackScore(for: entry.logicalPath) else { return nil }
+            return (entry, score)
+        }.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.entry.logicalPath.localizedStandardCompare(rhs.entry.logicalPath) == .orderedAscending
+        }
+        for item in scored.prefix(12) {
+            if let data = readEntry(item.entry),
+               ArtworkInspector.isUsableArtwork(data, allowIconSize: false) {
+                return commitCover(data)
+            }
+        }
+
+        // Priority 3: Script config.window_icon and standard icon fallbacks.
+        for iconPath in scriptCovers.iconPaths + ArtworkInspector.iconCoverCandidatePaths {
+            let key = normalizeRelativePath(iconPath).lowercased()
+            if let entry = manifestByLower[key],
+               let data = readEntry(entry),
+               ArtworkInspector.isUsableArtwork(data, allowIconSize: true) {
+                return commitCover(data)
+            }
+        }
+
+        // Priority 4: General non-UI images/ fallback (up to 12 checks).
+        var checked = 0
+        for entry in manifest.entries where checked < 12 {
+            let lower = entry.logicalPath.lowercased()
+            guard lower.hasPrefix("images/") else { continue }
+            let ext = URL(fileURLWithPath: lower).pathExtension
+            guard ["png", "jpg", "jpeg", "webp"].contains(ext) else { continue }
+            guard !GalleryAssetClassifier.isLikelyUIPath(entry.logicalPath) else { continue }
+            checked += 1
+            if let data = readEntry(entry),
+               ArtworkInspector.isUsableArtwork(data, allowIconSize: false) {
+                return commitCover(data)
+            }
+        }
+
+        return .notFound
     }
 
     private static func openConnection(

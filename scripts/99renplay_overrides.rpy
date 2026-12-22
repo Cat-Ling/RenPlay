@@ -45,6 +45,9 @@ init 999 python hide:
         "last_stats_flush": 0.0,
         "frozen_vars": {},
         "saved_textbox_bg": {},
+        "virtual_mouse_pos": None,
+        "ready_ticks": 0,
+        "ready_notified": False,
     }
     _rt_mod._state = _state
 
@@ -221,6 +224,7 @@ init 999 python hide:
     _renplay_c_get_ss_mode = None
     _renplay_c_on_ss_saved = None
     _renplay_c_suppress_touch = None
+    _renplay_c_notify_ready = None
 
     try:
         _renplay_self_lib = _renplay_ctypes.CDLL(None)
@@ -287,6 +291,11 @@ init 999 python hide:
         if _renplay_c_suppress_touch is not None:
             _renplay_c_suppress_touch.argtypes = []
             _renplay_c_suppress_touch.restype = _renplay_ctypes.c_int
+
+        _renplay_c_notify_ready = getattr(_renplay_self_lib, "renplay_bridge_notify_engine_ready", None)
+        if _renplay_c_notify_ready is not None:
+            _renplay_c_notify_ready.argtypes = []
+            _renplay_c_notify_ready.restype = None
     except Exception:
         _renplay_c_consume_cmd = None
 
@@ -332,6 +341,27 @@ init 999 python hide:
                 if _ecls is not None:
                     _renplay_ctrl_exc_list.append(_ecls)
     _renplay_control_exceptions = tuple(_renplay_ctrl_exc_list)
+
+    _orig_renpy_load = getattr(renpy, "load", None)
+    if _orig_renpy_load is not None and not getattr(_orig_renpy_load, "_renplay_autoload_wrapped", False):
+        def _renplay_safe_autoload(filename, *args, **kwargs):
+            pending = _state.get("pending_autoload", "")
+            is_startup_autoload = bool(pending) and (_renplay_normalize_slot(filename) == pending)
+            if not is_startup_autoload:
+                return _orig_renpy_load(filename, *args, **kwargs)
+            try:
+                return _orig_renpy_load(filename, *args, **kwargs)
+            except _renplay_control_exceptions:
+                raise
+            except Exception:
+                _renplay_clear_autoload()
+                try:
+                    renpy.notify("Could not resume save (incompatible script). Opening Main Menu.")
+                except Exception:
+                    pass
+                return None
+        _renplay_safe_autoload._renplay_autoload_wrapped = True
+        renpy.load = _renplay_safe_autoload
 
     def _renplay_open_menu_screen(screen_name):
         try:
@@ -412,6 +442,37 @@ init 999 python hide:
             _renplay_pg_mods.append(_m)
 
     _renplay_pg = _renplay_pg_mods[0] if _renplay_pg_mods else None
+
+    def _renplay_make_mouse_get_pos(orig_fn):
+        def _renplay_mouse_get_pos():
+            vpos = _state.get("virtual_mouse_pos")
+            if vpos is not None:
+                return vpos
+            return orig_fn()
+        return _renplay_mouse_get_pos
+
+    _renplay_mouse_pg_mods = list(_renplay_pg_mods)
+    for _draw_pkg, _draw_mod in (
+        (getattr(renpy, "gl2", None), "gl2draw"),
+        (getattr(renpy, "gl", None), "gldraw"),
+    ):
+        _dm = getattr(_draw_pkg, _draw_mod, None) if _draw_pkg is not None else None
+        _dpg = getattr(_dm, "pygame", None) if _dm is not None else None
+        if _dpg is not None and _dpg not in _renplay_mouse_pg_mods:
+            _renplay_mouse_pg_mods.append(_dpg)
+
+    for _m in _renplay_mouse_pg_mods:
+        _ms = getattr(_m, "mouse", None)
+        if _ms is None or getattr(_ms, "_renplay_mouse_hooked", False):
+            continue
+        _orig_get_pos = getattr(_ms, "get_pos", None)
+        if _orig_get_pos is None:
+            continue
+        try:
+            _ms.get_pos = _renplay_make_mouse_get_pos(_orig_get_pos)
+            _ms._renplay_mouse_hooked = True
+        except Exception:
+            pass
 
     if _renplay_c_start_input is not None and _renplay_pg_mods:
         def _renplay_has_screen_keyboard():
@@ -502,6 +563,7 @@ init 999 python hide:
                                 return None
                         except Exception:
                             pass
+                        _state["virtual_mouse_pos"] = None
                     return _orig_ctrl_event(ev)
 
                 _ctrl_mod.event = _renplay_controller_event
@@ -717,81 +779,136 @@ init 999 python hide:
             if _renplay_safe_mode:
                 _renplay_post_rpc_reply_obj({"op": "unlock_gallery", "ok": False, "error": "Disabled in Safe Mode"})
                 return
+            _warnings = []
+            _saved_seen_ever = None
+            _saved_seen_images = None
+            _saved_seen_audio = None
+            _flipped_flags = []
             try:
-                p = renpy.game.persistent
-                if getattr(p, "_seen_ever", None) is None or not isinstance(p._seen_ever, dict):
-                    p._seen_ever = {}
-                namemap = getattr(renpy.game.script, "namemap", {})
-                for k in namemap.keys():
-                    p._seen_ever[k] = True
+                p = getattr(renpy.game, "persistent", None)
+                if p is None:
+                    _renplay_post_rpc_reply_obj({
+                        "op": "unlock_gallery",
+                        "ok": False,
+                        "error": "Persistent storage is not ready yet",
+                    })
+                    return
 
-                if getattr(p, "_seen_images", None) is None:
-                    try:
-                        p._seen_images = {}
-                    except Exception:
-                        pass
-                imgs = getattr(renpy.display.image, "images", {})
-                if isinstance(p._seen_images, dict):
-                    for ik in imgs.keys():
-                        p._seen_images[ik] = True
-                elif isinstance(p._seen_images, set):
-                    for ik in imgs.keys():
-                        p._seen_images.add(ik)
+                # Snapshot mutable persistent fields so we can roll back cleanly if saving fails.
+                _cur_ever = getattr(p, "_seen_ever", None)
+                if isinstance(_cur_ever, dict):
+                    _saved_seen_ever = dict(_cur_ever)
+                _cur_imgs = getattr(p, "_seen_images", None)
+                if isinstance(_cur_imgs, (dict, set)):
+                    _saved_seen_images = _cur_imgs.copy()
+                _cur_audio = getattr(p, "_seen_audio", None)
+                if isinstance(_cur_audio, (dict, set)):
+                    _saved_seen_audio = _cur_audio.copy()
 
-                audio_count = 0
-                if getattr(p, "_seen_audio", None) is None:
-                    try:
-                        p._seen_audio = {}
-                    except Exception:
-                        pass
-                _audio_exts = (".ogg", ".mp3", ".wav", ".opus", ".flac", ".m4a", ".aac", ".webm")
+                # 1. Mark real string labels seen (NEVER dump AST node tuples from namemap;
+                #    that bloats persistent with 100k+ keys and can break save/load).
+                label_count = 0
                 try:
-                    for _dir, _fn in renpy.loader.listdirfiles(common=False, game=True):
-                        if _fn and _fn.lower().endswith(_audio_exts):
-                            if isinstance(getattr(p, "_seen_audio", None), dict):
-                                p._seen_audio[_fn] = True
-                                audio_count += 1
-                            elif isinstance(getattr(p, "_seen_audio", None), set):
-                                p._seen_audio.add(_fn)
-                                audio_count += 1
-                except Exception:
-                    pass
+                    if getattr(p, "_seen_ever", None) is None or not isinstance(p._seen_ever, dict):
+                        p._seen_ever = {}
+                    namemap = getattr(getattr(renpy.game, "script", None), "namemap", None)
+                    if isinstance(namemap, dict):
+                        _max_labels = 5000
+                        _str_types = (str,) if str is not bytes else (str, unicode)
+                        for k in list(namemap.keys()):
+                            if not isinstance(k, _str_types):
+                                continue
+                            if k.startswith("_") or " " in k:
+                                continue
+                            if k not in p._seen_ever:
+                                p._seen_ever[k] = True
+                                label_count += 1
+                            if label_count >= _max_labels:
+                                _warnings.append("Label unlock capped at %d entries" % _max_labels)
+                                break
+                except Exception as exc:
+                    _warnings.append("Labels skipped: %s" % str(exc))
 
-                _gi_cls = getattr(renpy.store, "__GalleryImage", None)
-                if _gi_cls is not None:
-                    _gi_cls.check_unlock = lambda self, all_prior: True
-                _gb_cls = getattr(renpy.store, "__GalleryButton", None)
-                if _gb_cls is not None:
-                    _gb_cls.check_unlock = lambda self: True
-                _gal_cls = getattr(renpy.store, "Gallery", None)
-                if _gal_cls is not None and hasattr(_gal_cls, "is_unlocked"):
-                    _gal_cls.is_unlocked = lambda self, *args, **kwargs: True
-                _mr_cls = getattr(renpy.store, "MusicRoom", None)
-                if _mr_cls is not None and hasattr(_mr_cls, "is_unlocked"):
-                    _mr_cls.is_unlocked = lambda self, filename: True
+                # 2. Mark declared display images seen.
+                image_count = 0
+                try:
+                    if getattr(p, "_seen_images", None) is None:
+                        p._seen_images = {}
+                    imgs = getattr(getattr(renpy.display, "image", None), "images", None)
+                    if isinstance(imgs, dict):
+                        if isinstance(p._seen_images, dict):
+                            for ik in list(imgs.keys()):
+                                p._seen_images[ik] = True
+                                image_count += 1
+                        elif isinstance(p._seen_images, set):
+                            for ik in list(imgs.keys()):
+                                p._seen_images.add(ik)
+                                image_count += 1
+                except Exception as exc:
+                    _warnings.append("Images skipped: %s" % str(exc))
+
+                # 3. Mark game audio tracks seen.
+                audio_count = 0
+                try:
+                    if getattr(p, "_seen_audio", None) is None:
+                        p._seen_audio = {}
+                    _audio_exts = (".ogg", ".mp3", ".wav", ".opus", ".flac", ".m4a", ".aac", ".webm")
+                    if isinstance(getattr(p, "_seen_audio", None), (dict, set)):
+                        for _dir, _fn in renpy.loader.listdirfiles(common=False, game=True):
+                            if _fn and _fn.lower().endswith(_audio_exts):
+                                if isinstance(p._seen_audio, dict):
+                                    p._seen_audio[_fn] = True
+                                    audio_count += 1
+                                else:
+                                    p._seen_audio.add(_fn)
+                                    audio_count += 1
+                except Exception as exc:
+                    _warnings.append("Audio skipped: %s" % str(exc))
+
+                # 4. Patch gallery/music-room/replay unlock predicates idempotently.
+                #    Do NOT override Replay.__init__ or global renpy.exports.seen_* functions,
+                #    as games rely on those for story branching and save/load serialization.
+                try:
+                    _gi_cls = getattr(renpy.store, "__GalleryImage", None)
+                    if _gi_cls is not None and not getattr(_gi_cls, "_renplay_unlock_hooked", False):
+                        _gi_cls.check_unlock = lambda self, all_prior: True
+                        _gi_cls._renplay_unlock_hooked = True
+                except Exception as exc:
+                    _warnings.append("GalleryImage hook skipped: %s" % str(exc))
+
+                try:
+                    _gb_cls = getattr(renpy.store, "__GalleryButton", None)
+                    if _gb_cls is not None and not getattr(_gb_cls, "_renplay_unlock_hooked", False):
+                        _gb_cls.check_unlock = lambda self: True
+                        _gb_cls._renplay_unlock_hooked = True
+                except Exception as exc:
+                    _warnings.append("GalleryButton hook skipped: %s" % str(exc))
+
+                try:
+                    _gal_cls = getattr(renpy.store, "Gallery", None)
+                    if _gal_cls is not None and hasattr(_gal_cls, "is_unlocked") and not getattr(_gal_cls, "_renplay_unlock_hooked", False):
+                        _gal_cls.is_unlocked = lambda self, *args, **kwargs: True
+                        _gal_cls._renplay_unlock_hooked = True
+                except Exception as exc:
+                    _warnings.append("Gallery hook skipped: %s" % str(exc))
+
+                try:
+                    _mr_cls = getattr(renpy.store, "MusicRoom", None)
+                    if _mr_cls is not None and hasattr(_mr_cls, "is_unlocked") and not getattr(_mr_cls, "_renplay_unlock_hooked", False):
+                        _mr_cls.is_unlocked = lambda self, filename: True
+                        _mr_cls._renplay_unlock_hooked = True
+                except Exception as exc:
+                    _warnings.append("MusicRoom hook skipped: %s" % str(exc))
+
                 _rp_cls = getattr(renpy.store, "Replay", None)
-                if _rp_cls is not None:
-                    _rp_cls.get_sensitive = lambda self: True
-                    if not getattr(_rp_cls, "_renplay_unlock_hooked", False):
-                        _orig_rp_init = _rp_cls.__init__
-                        def _renplay_rp_init(self, *args, **kwargs):
-                            _orig_rp_init(self, *args, **kwargs)
-                            if getattr(self, "locked", None) is not False:
-                                self.locked = False
-                        _rp_cls.__init__ = _renplay_rp_init
+                try:
+                    if _rp_cls is not None and hasattr(_rp_cls, "get_sensitive") and not getattr(_rp_cls, "_renplay_unlock_hooked", False):
+                        _rp_cls.get_sensitive = lambda self: True
                         _rp_cls._renplay_unlock_hooked = True
+                except Exception as exc:
+                    _warnings.append("Replay hook skipped: %s" % str(exc))
 
-                renpy.exports.seen_image = lambda *args, **kwargs: True
-                renpy.exports.seen_label = lambda *args, **kwargs: True
-                if hasattr(renpy.exports, "seen_audio"):
-                    renpy.exports.seen_audio = lambda *args, **kwargs: True
-                if hasattr(renpy, "seen_image"):
-                    renpy.seen_image = lambda *args, **kwargs: True
-                if hasattr(renpy, "seen_label"):
-                    renpy.seen_label = lambda *args, **kwargs: True
-                if hasattr(renpy, "seen_audio"):
-                    renpy.seen_audio = lambda *args, **kwargs: True
-
+                # 5. Clear conditions on live Gallery/MusicRoom/Replay instances in store dicts.
                 gallery_count = 0
                 try:
                     _store_dicts = [renpy.store.__dict__]
@@ -832,6 +949,10 @@ init 999 python hide:
                                 try:
                                     if isinstance(obj.always_unlocked, set):
                                         for _track in getattr(obj, "playlist", []):
+                                            try:
+                                                hash(_track)
+                                            except TypeError:
+                                                continue
                                             obj.always_unlocked.add(_track)
                                 except Exception:
                                     pass
@@ -840,17 +961,19 @@ init 999 python hide:
                                     obj.locked = False
                                 except Exception:
                                     pass
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _warnings.append("Store scan skipped: %s" % str(exc))
 
+                # 6. Only flip explicitly named unlock-boolean persistent flags (never broad
+                #    story flags like scene_*, ending_*, extra_*, bonus_*).
                 flag_count = 0
                 try:
                     _pos_pat = _renplay_re.compile(
-                        r"(?:^|_)(?:gallery|cg|replay|scene|ending|bonus|extra|album|unlock|unlocked)(?:$|_|\d)",
+                        r"(?:^|_)(?:unlock|unlocked)(?:$|_|\d)|^(?:gallery|cg|replay|album)_unlock(?:ed)?(?:$|_|\d)",
                         _renplay_re.I,
                     )
                     _neg_pat = _renplay_re.compile(
-                        r"(?:^|_)(?:hide|hidden|disable|disabled|censor|censored|mute|skip|cheat|debug|hard|bad|fail|block|reset|auto|confirm|prompt|warning|tutorial|sfw|family)(?:$|_|\d)",
+                        r"(?:^|_)(?:hide|hidden|disable|disabled|censor|censored|mute|skip|cheat|debug|hard|bad|fail|block|reset|auto|confirm|prompt|warning|tutorial|sfw|family|migration|migrated|init|initialized|loaded|ready|seen|check|checked)(?:$|_|\d)",
                         _renplay_re.I,
                     )
                     _p_dict = getattr(p, "__dict__", {})
@@ -868,24 +991,67 @@ init 999 python hide:
                         if _pos_pat.search(_pks):
                             try:
                                 setattr(p, _pk, True)
+                                _flipped_flags.append(_pk)
                                 flag_count += 1
                             except Exception:
                                 pass
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _warnings.append("Persistent flags skipped: %s" % str(exc))
 
-                renpy.loadsave.save_persistent()
+                # Persist safely; roll back in-memory mutations if save_persistent fails.
+                try:
+                    renpy.loadsave.save_persistent()
+                except Exception as save_exc:
+                    if _saved_seen_ever is not None:
+                        p._seen_ever = _saved_seen_ever
+                    if _saved_seen_images is not None:
+                        p._seen_images = _saved_seen_images
+                    if _saved_seen_audio is not None:
+                        p._seen_audio = _saved_seen_audio
+                    for _fk in _flipped_flags:
+                        try:
+                            setattr(p, _fk, False)
+                        except Exception:
+                            pass
+                    _renplay_post_rpc_reply_obj({
+                        "op": "unlock_gallery",
+                        "ok": False,
+                        "error": "Could not save persistent data (rolled back): %s" % str(save_exc),
+                    })
+                    return
+
                 renpy.exports.restart_interaction()
                 _renplay_post_rpc_reply_obj({
                     "op": "unlock_gallery",
                     "ok": True,
-                    "images": len(imgs),
-                    "blocks": len(namemap),
+                    "images": image_count,
+                    "blocks": label_count,
                     "audio": audio_count,
                     "galleries": gallery_count,
                     "flags": flag_count,
+                    "warnings": _warnings,
                 })
             except Exception as exc:
+                if _saved_seen_ever is not None:
+                    try:
+                        renpy.game.persistent._seen_ever = _saved_seen_ever
+                    except Exception:
+                        pass
+                if _saved_seen_images is not None:
+                    try:
+                        renpy.game.persistent._seen_images = _saved_seen_images
+                    except Exception:
+                        pass
+                if _saved_seen_audio is not None:
+                    try:
+                        renpy.game.persistent._seen_audio = _saved_seen_audio
+                    except Exception:
+                        pass
+                for _fk in _flipped_flags:
+                    try:
+                        setattr(renpy.game.persistent, _fk, False)
+                    except Exception:
+                        pass
                 _renplay_post_rpc_reply_obj({"op": "unlock_gallery", "ok": False, "error": str(exc)})
             return
         if op == "list_vars":
@@ -967,6 +1133,15 @@ init 999 python hide:
     _renplay_mtype = _renplay_ctypes.c_int(0)
 
     def _renplay_poll_bridge():
+        if not _state["ready_notified"]:
+            _state["ready_ticks"] += 1
+            if _state["ready_ticks"] >= 2:
+                _state["ready_notified"] = True
+                if _renplay_c_notify_ready is not None:
+                    try:
+                        _renplay_c_notify_ready()
+                    except Exception:
+                        pass
         if _state["pending_autoload"] and bool(getattr(store, "main_menu", False)):
             _slot = _state["pending_autoload"]
             _state["pending_autoload"] = ""
@@ -1077,15 +1252,24 @@ init 999 python hide:
                     py = int(max(0.0, min(1.0, float(_renplay_my.value))) * max(1, int(ph)))
                     etype = int(_renplay_mtype.value)
                     btn = int(_renplay_mbtn.value)
+                    if etype == 3:
+                        _state["virtual_mouse_pos"] = None
+                        continue
                     if etype == 0:
+                        prev = _state.get("virtual_mouse_pos")
+                        if prev == (px, py):
+                            continue
+                        rel = (px - prev[0], py - prev[1]) if prev is not None else (0, 0)
+                        _state["virtual_mouse_pos"] = (px, py)
                         _renplay_pg.event.post(_renplay_pg.event.Event(
                             _renplay_pg.MOUSEMOTION,
                             pos=(px, py),
-                            rel=(0, 0),
+                            rel=rel,
                             buttons=(0, 0, 0),
                             renplay_virtual=True,
                         ))
                     elif etype == 1:
+                        _state["virtual_mouse_pos"] = (px, py)
                         _renplay_pg.event.post(_renplay_pg.event.Event(
                             _renplay_pg.MOUSEBUTTONDOWN,
                             pos=(px, py),
@@ -1093,6 +1277,7 @@ init 999 python hide:
                             renplay_virtual=True,
                         ))
                     elif etype == 2:
+                        _state["virtual_mouse_pos"] = (px, py)
                         _renplay_pg.event.post(_renplay_pg.event.Event(
                             _renplay_pg.MOUSEBUTTONUP,
                             pos=(px, py),

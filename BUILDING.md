@@ -17,7 +17,7 @@ swift test --filter RenPlayCoreTests
 xtool dev build --ipa -c release
 ```
 
-`fetch_engines.sh` downloads `MetalANGLE.framework`, `renpy7_8_7.framework` through `renpy8_6_1.framework`, `7.8.7.zip` through `8.6.1.zip`, and `engines-manifest.json` from the release tag (`engines-v1` by default, or pass a tag argument) into `BundleResources/Frameworks/` and `BundleResources/Engines/`.
+`fetch_engines.sh` downloads `MetalANGLE.framework`, `renpy7_8_7.framework` through `renpy8_6_2.framework`, `7.8.7.zip` through `8.6.2.zip`, `engines-manifest.json`, and `TheQuestionDemo.zip` from the release tag (`engines-v1` by default, or pass a tag argument) into `BundleResources/`.
 
 `xtool dev build --ipa -c release` packages the app according to [xtool.yml](xtool.yml) (`bundleID: com.catling.RenPlay`, `product: RenPlay`) and writes the IPA under `xtool/RenPlay.ipa`.
 
@@ -36,4 +36,4 @@ At app runtime, [EngineLauncher.swift](Sources/RenPlay/EngineLauncher.swift) als
 | Workflow | Trigger | Purpose |
 |---|---|---|
 | [.github/workflows/build-engines.yml](.github/workflows/build-engines.yml) | Manual dispatch | Builds dynamic `.framework` + `.zip` archives on `macos-15` for configured Ren'Py tags and publishes the `engines-v*` release. |
-| [.github/workflows/build-ipa.yml](.github/workflows/build-ipa.yml) | Manual dispatch | Runs `check_docs_and_ai_guide.py` and `swift test --filter RenPlayCoreTests` on `ubuntu-24.04`, fetches engine packs on `macos-15`, builds the release IPA with `xtool`, strips signatures for clean sideloading, and optionally publishes a tagged GitHub Release (`v1.0.0-<short-sha>`). |
+| [.github/workflows/build-ipa.yml](.github/workflows/build-ipa.yml) | Push to `main`, `v*` tag push, or manual dispatch | Runs `check_docs_and_ai_guide.py` and `swift test --filter RenPlayCoreTests` on `ubuntu-24.04`. Skips macOS builds on doc-only `main` pushes. Stamps the version into `RenPlay-Info.plist`, fetches engine packs on `macos-15`, builds the unsigned release IPA with `xtool`, strips signatures, writes `SHA256SUMS.txt`, and publishes either a rolling `nightly` pre-release (on `main` pushes) or a versioned `v*` release with commit changelog (on tag pushes). |

@@ -113,7 +113,7 @@ struct GameDetailView: View {
             Button("Cancel", role: .cancel) {}
         }
         .alert("Game Version", isPresented: $showVersionAlert) {
-            TextField("Version (e.g. 1.0.0)", text: $draftInput)
+            TextField("Version (e.g. 1.0, Episode 9, Chapter 3)", text: $draftInput)
                 .textInputAutocapitalization(.never)
             Button("Save") {
                 var copy = game
@@ -130,19 +130,38 @@ struct GameDetailView: View {
 
     @ViewBuilder
     private func heroSection(for game: GameEntry) -> some View {
-        let heroImage = loadArtwork(relPath: game.customHeroPath ?? game.customCoverPath ?? game.coverRelativePath, game: game)
-        let accent = Color(category: game.category)
+        let dir = appState.libraryStore.gameDirectory(for: game)
+        let heroURLs = [game.customHeroPath, game.customCoverPath, game.coverRelativePath]
+            .compactMap { $0 }
+            .map { dir.appendingPathComponent($0) }
+        let resolvedHero = ArtworkLoader.shared.loadArtwork(candidates: heroURLs)
+        let accent = Color(hexColor: appState.category(for: game)?.hexColor)
 
         ZStack(alignment: .bottom) {
             Group {
-                if let heroImage {
+                if let resolvedHero {
                     Color.clear
                         .frame(maxWidth: .infinity)
                         .frame(height: 230)
                         .overlay {
-                            Image(uiImage: heroImage)
-                                .resizable()
-                                .scaledToFill()
+                            switch resolvedHero.style {
+                            case .fill:
+                                Image(uiImage: resolvedHero.image)
+                                    .resizable()
+                                    .scaledToFill()
+                            case .fitWithBackdrop:
+                                LinearGradient(
+                                    colors: [accent.opacity(0.32), accent.opacity(0.12)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                .overlay {
+                                    Image(uiImage: resolvedHero.image)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .padding(24)
+                                }
+                            }
                         }
                         .clipped()
                         .overlay {
@@ -154,21 +173,19 @@ struct GameDetailView: View {
                         }
                 } else {
                     LinearGradient(
-                        colors: [accent.opacity(0.35), Color(.systemBackground)],
+                        colors: [accent.opacity(0.32), Color(.systemBackground)],
                         startPoint: .top,
                         endPoint: .bottom
                     )
                     .frame(height: 170)
                     .overlay {
-                        Image(systemName: "books.vertical.fill")
-                            .font(.system(size: 52))
-                            .foregroundStyle(.white.opacity(0.3))
-                            .offset(y: -18)
+                        GameArtworkFallbackView(title: game.displayName, accentHexColor: appState.category(for: game)?.hexColor)
+                            .opacity(0.45)
                     }
                 }
             }
 
-            if game.settings.showTitleWithArtwork || heroImage == nil {
+            if game.settings.showTitleWithArtwork || resolvedHero == nil {
                 VStack(spacing: 4) {
                     Text(game.displayName)
                         .font(.title2.bold())
@@ -188,14 +205,14 @@ struct GameDetailView: View {
 
     private func subtitleLine(for game: GameEntry) -> String {
         var items: [String] = []
-        if let ver = game.gameVersion, !ver.isEmpty {
+        if let ver = game.formattedVersion {
             items.append(ver)
         }
         if let size = game.sizeBytes, size > 0 {
             items.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
         }
         if game.remoteSource != nil {
-            items.append("Network Share")
+            items.append("SMB Share")
         }
         return items.joined(separator: " • ")
     }
@@ -203,7 +220,7 @@ struct GameDetailView: View {
     private func playButton(for game: GameEntry, resolved: EngineInfo?) -> some View {
         let resumeSlot = saveSlots.filter { $0.renpySlotName != nil }.max(by: { $0.modifiedAt < $1.modifiedAt })
         let pctLabel = game.dialogueProgressFraction.map { " • \(Int(($0 * 100).rounded()))%" } ?? ""
-        let tintColor = Color(category: game.category)
+        let tintColor = Color(hexColor: appState.category(for: game)?.hexColor)
 
         return Group {
             if let resumeSlot, let slotName = resumeSlot.renpySlotName {
@@ -221,7 +238,7 @@ struct GameDetailView: View {
                     .tint(tintColor)
                     .controlSize(.large)
                     .clipShape(.capsule)
-                    .disabled(resolved == nil || appState.isLaunching)
+                    .disabled(resolved == nil || appState.isLaunching || appState.isImporting)
 
                     Button {
                         appState.launch(game: game, autoloadSlot: nil)
@@ -236,7 +253,7 @@ struct GameDetailView: View {
                     .controlSize(.large)
                     .clipShape(.capsule)
                     .fixedSize(horizontal: true, vertical: false)
-                    .disabled(resolved == nil || appState.isLaunching)
+                    .disabled(resolved == nil || appState.isLaunching || appState.isImporting)
                 }
             } else {
                 Button {
@@ -251,7 +268,7 @@ struct GameDetailView: View {
                 .tint(tintColor)
                 .controlSize(.large)
                 .clipShape(.capsule)
-                .disabled(resolved == nil || appState.isLaunching)
+                .disabled(resolved == nil || appState.isLaunching || appState.isImporting)
             }
         }
     }
@@ -305,6 +322,7 @@ struct GameDetailView: View {
                     Button("Sync Scripts", systemImage: "arrow.triangle.2.circlepath") {
                         Task { await appState.refreshRemoteSMBGame(game) }
                     }
+                    .disabled(appState.isImporting || appState.isLaunching)
                 }
                 Button("Rename Game...", systemImage: "pencil") {
                     draftInput = game.displayName
@@ -316,21 +334,27 @@ struct GameDetailView: View {
                 }
                 AIHelpButton(appState: appState, game: game)
                 Menu("Category", systemImage: "tag") {
-                    Button("None") {
+                    Button {
                         var copy = game
-                        copy.category = nil
+                        copy.setCategoryID(nil)
                         appState.updateGame(copy)
+                    } label: {
+                        if game.effectiveCategoryID == nil {
+                            Label("None", systemImage: "checkmark")
+                        } else {
+                            Text("None")
+                        }
                     }
-                    ForEach(GameCategory.allCases, id: \.self) { cat in
+                    ForEach(appState.appSettings.categories) { cat in
                         Button {
                             var copy = game
-                            copy.category = cat
+                            copy.setCategoryID(cat.id)
                             appState.updateGame(copy)
                         } label: {
-                            if game.category == cat {
-                                Label(cat.displayName, systemImage: "checkmark")
+                            if game.effectiveCategoryID == cat.id {
+                                Label(cat.name, systemImage: "checkmark")
                             } else {
-                                Text(cat.displayName)
+                                Text(cat.name)
                             }
                         }
                     }
@@ -339,6 +363,7 @@ struct GameDetailView: View {
                 Button(game.remoteSource != nil ? "Remove from Library" : "Delete Game", systemImage: "trash", role: .destructive) {
                     pendingDelete = game
                 }
+                .disabled(appState.isImporting || appState.isLaunching)
             } label: {
                 quickActionCircle(title: "More", systemImage: "ellipsis")
             }
@@ -404,12 +429,12 @@ struct GameDetailView: View {
                                     saveStripCardBody(slot, showPlayBadge: true)
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(appState.resolvedEngine(for: game) == nil || appState.isLaunching)
+                                .disabled(appState.resolvedEngine(for: game) == nil || appState.isLaunching || appState.isImporting)
                                 .contextMenu {
                                     Button("Load Save & Play", systemImage: "play.fill") {
                                         appState.launch(game: game, autoloadSlot: slotName)
                                     }
-                                    .disabled(appState.resolvedEngine(for: game) == nil || appState.isLaunching)
+                                    .disabled(appState.resolvedEngine(for: game) == nil || appState.isLaunching || appState.isImporting)
                                 }
                             } else {
                                 NavigationLink {
@@ -432,7 +457,7 @@ struct GameDetailView: View {
             Color.clear
                 .frame(width: 148, height: 84)
                 .overlay {
-                    if let data = slot.screenshotData, let img = UIImage(data: data) {
+                    if let data = slot.screenshotData, let img = ArtworkLoader.decodeValidImage(data: data) {
                         Image(uiImage: img)
                             .resizable()
                             .scaledToFill()
@@ -480,6 +505,12 @@ struct GameDetailView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     statCard(title: "Play Time", value: formatPlayTime(game.playTimeSeconds))
+                    if let seen = game.dialogueSeenCount,
+                       let total = game.dialogueTotalCount,
+                       total > 0 {
+                        let pct = Int(min(100, (Double(seen) / Double(total) * 100).rounded()))
+                        statCard(title: "Progress", value: "\(pct)% (\(seen)/\(total))")
+                    }
                     statCard(
                         title: "Last Played",
                         value: game.lastPlayedAt?.formatted(date: .abbreviated, time: .omitted) ?? "Never"
@@ -622,14 +653,14 @@ struct GameDetailView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(appState.isImporting)
+                .disabled(appState.isImporting || appState.isLaunching)
 
-                Button("Sync") {
+                Button(appState.activeOperationGameID == game.id ? "Syncing..." : "Sync Scripts") {
                     Task { await appState.refreshRemoteSMBGame(game) }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(appState.isImporting)
+                .disabled(appState.isImporting || appState.isLaunching)
             }
         }
         .padding(14)
@@ -643,12 +674,6 @@ struct GameDetailView: View {
     private func reloadSaves() {
         guard let game else { return }
         saveSlots = appState.saveManager.listSaves(in: appState.libraryStore.saveDirectory(for: game))
-    }
-
-    private func loadArtwork(relPath: String?, game: GameEntry) -> UIImage? {
-        guard let relPath else { return nil }
-        let url = appState.libraryStore.gameDirectory(for: game).appendingPathComponent(relPath)
-        return UIImage(contentsOfFile: url.path)
     }
 
     private func formatPlayTime(_ seconds: TimeInterval) -> String {
@@ -682,6 +707,7 @@ struct GameSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showVariantPicker = false
     @State private var showSMBSourceEditor = false
+    @State private var confirmResetGameSettings = false
 
     private var game: GameEntry? {
         appState.games.first(where: { $0.id == gameID })
@@ -716,9 +742,9 @@ struct GameSettingsSheet: View {
 
                     Section("Appearance") {
                         Picker("Category", selection: categoryBinding(binding)) {
-                            Text("None").tag(Optional<GameCategory>.none)
-                            ForEach(GameCategory.allCases, id: \.self) { cat in
-                                Text(cat.displayName).tag(Optional(cat))
+                            Text("None").tag(Optional<String>.none)
+                            ForEach(appState.appSettings.categories) { cat in
+                                Text(cat.name).tag(Optional(cat.id))
                             }
                         }
                         Toggle("Show Title With Artwork", isOn: binding.settings.showTitleWithArtwork)
@@ -726,19 +752,21 @@ struct GameSettingsSheet: View {
                             title: "Set Cover Image...",
                             hasCustomImage: game.customCoverPath != nil,
                             onSelectData: { data in appState.setCustomArtwork(data: data, kind: .cover, for: game) },
-                            onReset: { appState.clearCustomArtwork(kind: .cover, for: game) }
+                            onReset: { appState.clearCustomArtwork(kind: .cover, for: game) },
+                            onError: { msg in appState.showError(msg, title: "Artwork Failed") }
                         )
                         ArtworkPhotoPicker(
                             title: "Set Hero Image...",
                             hasCustomImage: game.customHeroPath != nil,
                             onSelectData: { data in appState.setCustomArtwork(data: data, kind: .hero, for: game) },
-                            onReset: { appState.clearCustomArtwork(kind: .hero, for: game) }
+                            onReset: { appState.clearCustomArtwork(kind: .hero, for: game) },
+                            onError: { msg in appState.showError(msg, title: "Artwork Failed") }
                         )
                     }
 
                     if game.remoteSource != nil {
                         Section("Network Source") {
-                            Button("Edit SMB Address & Path...") {
+                            Button("Edit SMB Source...") {
                                 showSMBSourceEditor = true
                             }
                         }
@@ -779,6 +807,12 @@ struct GameSettingsSheet: View {
                             Text("Safe Mode locks Use Less Memory ON and disables Compatibility Patches, device variants, and runtime overrides for this game.")
                         }
                     }
+
+                    Section {
+                        Button("Reset Game Settings", role: .destructive) {
+                            confirmResetGameSettings = true
+                        }
+                    }
                 }
                 .navigationTitle("Game Settings")
                 .navigationBarTitleDisplayMode(.inline)
@@ -786,6 +820,20 @@ struct GameSettingsSheet: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Done") { dismiss() }
                     }
+                }
+                .confirmationDialog(
+                    "Reset Game Settings?",
+                    isPresented: $confirmResetGameSettings,
+                    titleVisibility: .visible
+                ) {
+                    Button("Reset Settings", role: .destructive) {
+                        var copy = game
+                        copy.settings = GameSettings()
+                        appState.updateGame(copy)
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Resets Safe Mode, engine override, rotation, and Ren'Py options for this game back to defaults.")
                 }
                 .sheet(isPresented: $showVariantPicker) {
                     VariantSelectionSheet(selectedVariants: binding.settings.selectedVariants)
@@ -813,12 +861,12 @@ struct GameSettingsSheet: View {
         )
     }
 
-    private func categoryBinding(_ game: Binding<GameEntry>) -> Binding<GameCategory?> {
-        Binding<GameCategory?>(
-            get: { game.wrappedValue.category },
+    private func categoryBinding(_ game: Binding<GameEntry>) -> Binding<String?> {
+        Binding<String?>(
+            get: { game.wrappedValue.effectiveCategoryID },
             set: { val in
                 var copy = game.wrappedValue
-                copy.category = val
+                copy.setCategoryID(val)
                 game.wrappedValue = copy
             }
         )
@@ -886,45 +934,179 @@ struct VariantSelectionSheet: View {
 }
 
 struct SessionLogViewer: View {
+    enum LogFileKind: String, CaseIterable, Identifiable {
+        case session = "renplay_session.log"
+        case traceback = "traceback.txt"
+        case engine = "log.txt"
+
+        var id: String { rawValue }
+
+        var shortTitle: String {
+            switch self {
+            case .session: return "Session"
+            case .traceback: return "Traceback"
+            case .engine: return "Engine"
+            }
+        }
+    }
+
     let appState: AppState
     let game: GameEntry
+    @State private var selectedKind: LogFileKind = .session
     @State private var logText = ""
+    @State private var searchText = ""
+    @State private var copied = false
+    @State private var confirmClearLogs = false
+    @State private var scrollToBottomTrigger = 0
 
     private var logDir: URL {
         appState.libraryStore.logDirectory(for: game)
     }
 
-    var body: some View {
-        ScrollView {
-            Text(logText.isEmpty ? "No session logs recorded yet." : logText)
-                .font(.caption.monospaced())
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-                .textSelection(.enabled)
+    private var gameDir: URL {
+        appState.libraryStore.gameDirectory(for: game)
+    }
+
+    private var filteredLines: [String] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        return logText.components(separatedBy: .newlines).filter {
+            $0.localizedCaseInsensitiveContains(query)
         }
-        .navigationTitle("Session Logs")
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                AIHelpButton(appState: appState, game: game, label: "Share for AI", systemImage: "square.and.arrow.up")
-                Button("Copy", systemImage: "doc.on.doc") {
-                    UIPasteboard.general.string = logText
+    }
+
+    private var displayedText: String {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            let matches = filteredLines
+            if matches.isEmpty {
+                return "No lines matching '\(query)'."
+            }
+            return matches.joined(separator: "\n")
+        }
+        return logText.isEmpty ? "No \(selectedKind.rawValue) recorded yet." : logText
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("Log File", selection: $selectedKind) {
+                ForEach(LogFileKind.allCases) { kind in
+                    let exists = resolveLogURL(for: kind) != nil
+                    Text(exists ? kind.shortTitle : "\(kind.shortTitle) (empty)").tag(kind)
                 }
-                .disabled(logText.isEmpty)
-                Button("Refresh", systemImage: "arrow.clockwise") {
-                    loadLogs()
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .overlay(alignment: .bottom) { Divider() }
+
+            if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack {
+                    Text("\(filteredLines.count) matching line\(filteredLines.count == 1 ? "" : "s")")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color(.secondarySystemBackground))
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(displayedText)
+                            .font(.caption.monospaced())
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                            .textSelection(.enabled)
+                        Color.clear
+                            .frame(height: 1)
+                            .id("LOG_BOTTOM_ANCHOR")
+                    }
+                }
+                .onChange(of: scrollToBottomTrigger) {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("LOG_BOTTOM_ANCHOR", anchor: .bottom)
+                    }
                 }
             }
         }
+        .navigationTitle("Session Logs")
+        .searchable(text: $searchText, prompt: "Filter log lines")
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Bottom", systemImage: "arrow.down.to.line") {
+                    scrollToBottomTrigger += 1
+                }
+                .disabled(logText.isEmpty)
+
+                Menu("Actions", systemImage: "ellipsis.circle") {
+                    AIHelpButton(appState: appState, game: game, label: "Share for AI", systemImage: "square.and.arrow.up")
+                    Button(copied ? "Copied" : "Copy Log", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                        UIPasteboard.general.string = displayedText
+                        copied = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(2))
+                            copied = false
+                        }
+                    }
+                    .disabled(logText.isEmpty)
+                    Button("Refresh", systemImage: "arrow.clockwise") {
+                        loadLogs()
+                    }
+                    Divider()
+                    Button("Clear Logs", systemImage: "trash", role: .destructive) {
+                        confirmClearLogs = true
+                    }
+                }
+            }
+        }
+        .confirmationDialog(
+            "Clear All Logs for \(game.displayName)?",
+            isPresented: $confirmClearLogs,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Logs", role: .destructive) {
+                clearLogs()
+            }
+            Button("Cancel", role: .cancel) {}
+        }
         .onAppear { loadLogs() }
+        .onChange(of: selectedKind) { loadLogs() }
+    }
+
+    private func resolveLogURL(for kind: LogFileKind) -> URL? {
+        let fm = FileManager.default
+        for dir in [logDir, gameDir] {
+            let url = dir.appendingPathComponent(kind.rawValue)
+            if fm.fileExists(atPath: url.path) {
+                return url
+            }
+        }
+        return nil
     }
 
     private func loadLogs() {
-        let logURL = logDir.appendingPathComponent("renplay_session.log")
-        if let content = try? String(contentsOf: logURL, encoding: .utf8) {
+        if let url = resolveLogURL(for: selectedKind),
+           let content = try? String(contentsOf: url, encoding: .utf8) {
             logText = content
         } else {
             logText = ""
         }
+    }
+
+    private func clearLogs() {
+        let fm = FileManager.default
+        for kind in LogFileKind.allCases {
+            for dir in [logDir, gameDir] {
+                let url = dir.appendingPathComponent(kind.rawValue)
+                if fm.fileExists(atPath: url.path) {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+        loadLogs()
     }
 }
 
@@ -944,6 +1126,9 @@ struct SMBGameSourceEditorSheet: View {
     @State private var password = ""
     @State private var domain = ""
     @State private var isSaving = false
+    @State private var isTesting = false
+    @State private var testStatusMessage: String?
+    @State private var testSucceeded = false
     @State private var loaded = false
 
     private var game: GameEntry? {
@@ -1037,7 +1222,29 @@ struct SMBGameSourceEditorSheet: View {
                         Text("Authentication")
                     }
 
+                    if let testStatusMessage {
+                        Section {
+                            Label(testStatusMessage, systemImage: testSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(testSucceeded ? .green : .red)
+                        }
+                    }
+
                     Section {
+                        Button {
+                            testConnection(existing: existingSource)
+                        } label: {
+                            if isTesting {
+                                HStack {
+                                    ProgressView()
+                                    Text("Testing Connection...")
+                                }
+                            } else {
+                                Text("Test Connection")
+                            }
+                        }
+                        .disabled(trimmedHost.isEmpty || trimmedShare.isEmpty || isTesting || isSaving)
+
                         Button {
                             applyChanges(for: game, existing: existingSource, resync: true)
                         } label: {
@@ -1050,12 +1257,12 @@ struct SMBGameSourceEditorSheet: View {
                                 Text("Save & Sync Scripts")
                             }
                         }
-                        .disabled(trimmedHost.isEmpty || trimmedShare.isEmpty || isSaving)
+                        .disabled(trimmedHost.isEmpty || trimmedShare.isEmpty || isSaving || isTesting)
 
                         Button("Save Source Only") {
                             applyChanges(for: game, existing: existingSource, resync: false)
                         }
-                        .disabled(trimmedHost.isEmpty || trimmedShare.isEmpty || isSaving)
+                        .disabled(trimmedHost.isEmpty || trimmedShare.isEmpty || isSaving || isTesting)
                     } footer: {
                         Text("Use Save & Sync Scripts when changing the share or folder path so RenPlay refreshes the remote file index.")
                     }
@@ -1088,6 +1295,71 @@ struct SMBGameSourceEditorSheet: View {
                             Button("Close") { dismiss() }
                         }
                     }
+            }
+        }
+    }
+
+    private func testConnection(existing: SMBGameSource) {
+        let serverMatches = linkedServer.map {
+            trimmedHost == $0.host && parsedPort == $0.port
+        } ?? false
+        let effUser: String
+        let effDomain: String
+        let effGuest: Bool
+        let effPass: String
+        if useCustomCredentials || linkedServer == nil {
+            effGuest = isGuest
+            effUser = isGuest ? "" : username.trimmingCharacters(in: .whitespacesAndNewlines)
+            effDomain = isGuest ? "" : domain.trimmingCharacters(in: .whitespacesAndNewlines)
+            effPass = isGuest ? "" : password
+        } else if let linkedServer {
+            effGuest = linkedServer.isGuest
+            effUser = linkedServer.username
+            effDomain = linkedServer.domain
+            effPass = appState.libraryStore.smbPassword(for: linkedServer.id)
+        } else {
+            effGuest = existing.isGuest
+            effUser = existing.username
+            effDomain = existing.domain
+            effPass = appState.libraryStore.smbPassword(for: existing)
+        }
+        _ = serverMatches
+
+        let profile = SMBServerProfile(
+            id: existing.serverID,
+            displayName: trimmedHost,
+            host: trimmedHost,
+            port: parsedPort,
+            username: effUser,
+            domain: effDomain,
+            isGuest: effGuest
+        )
+        let targetShare = trimmedShare
+        let targetPath = SMBClient.normalizeRelativePath(remotePath)
+
+        testStatusMessage = nil
+        isTesting = true
+        Task {
+            do {
+                let items = try await Task.detached(priority: .userInitiated) {
+                    try SMBClient.listDirectory(
+                        server: profile,
+                        password: effPass,
+                        share: targetShare,
+                        path: targetPath
+                    )
+                }.value
+                isTesting = false
+                testSucceeded = true
+                if SMBClient.looksLikeRenPyGame(items: items) {
+                    testStatusMessage = "Connected — Ren'Py game found (\(items.count) items)."
+                } else {
+                    testStatusMessage = "Connected — folder found (\(items.count) items)."
+                }
+            } catch {
+                isTesting = false
+                testSucceeded = false
+                testStatusMessage = error.localizedDescription
             }
         }
     }

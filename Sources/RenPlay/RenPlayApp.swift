@@ -45,6 +45,7 @@ struct RenPlayApp: App {
 
 struct ContentView: View {
     @Bindable var appState: AppState
+    @State private var archivePasswordInput = ""
 
     var body: some View {
         TabView {
@@ -64,17 +65,116 @@ struct ContentView: View {
                 }
         }
         .alert(
-            appState.activeErrorTitle,
+            appState.activeAlert?.title ?? appState.activeErrorTitle,
             isPresented: Binding(
-                get: { appState.activeError != nil },
-                set: { if !$0 { appState.activeError = nil } }
-            )
-        ) {
-            Button("OK", role: .cancel) {
-                appState.activeError = nil
+                get: { appState.activeAlert != nil || appState.activeError != nil },
+                set: { if !$0 { appState.dismissActiveAlert() } }
+            ),
+            presenting: appState.activeAlert
+        ) { alert in
+            if let retryID = alert.retryGameID,
+               let target = appState.games.first(where: { $0.id == retryID }) {
+                Button("Retry") {
+                    let slot = alert.retrySlot
+                    appState.dismissActiveAlert()
+                    appState.launch(game: target, autoloadSlot: slot)
+                }
             }
-        } message: {
-            Text(appState.activeError ?? "")
+            if let resyncID = alert.smbResyncGameID,
+               let target = appState.games.first(where: { $0.id == resyncID }) {
+                Button("Sync Scripts") {
+                    appState.dismissActiveAlert()
+                    Task { await appState.refreshRemoteSMBGame(target) }
+                }
+            }
+            if let editID = alert.smbEditGameID {
+                Button("Edit SMB Source") {
+                    appState.dismissActiveAlert()
+                    appState.smbEditSheetGameID = editID
+                }
+            }
+            Button("OK", role: .cancel) {
+                appState.dismissActiveAlert()
+            }
+        } message: { alert in
+            Text(alert.message)
+        }
+        .sheet(isPresented: Binding(
+            get: { appState.smbEditSheetGameID != nil },
+            set: { if !$0 { appState.smbEditSheetGameID = nil } }
+        )) {
+            if let editID = appState.smbEditSheetGameID {
+                SMBGameSourceEditorSheet(appState: appState, gameID: editID)
+            }
+        }
+        .alert(
+            "Password Required",
+            isPresented: Binding(
+                get: { appState.pendingArchivePassword != nil },
+                set: { if !$0 { archivePasswordInput = ""; appState.cancelArchivePasswordPrompt() } }
+            ),
+            presenting: appState.pendingArchivePassword
+        ) { _ in
+            SecureField("Archive password", text: $archivePasswordInput)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Unlock & Import") {
+                let pw = archivePasswordInput
+                archivePasswordInput = ""
+                appState.submitArchivePassword(pw)
+            }
+            Button("Cancel", role: .cancel) {
+                archivePasswordInput = ""
+                appState.cancelArchivePasswordPrompt()
+            }
+        } message: { prompt in
+            if let hint = prompt.errorHint {
+                Text("\(hint)\n\(prompt.item.url.lastPathComponent)")
+            } else {
+                Text("Enter the password to extract '\(prompt.item.url.lastPathComponent)'.")
+            }
+        }
+        .overlay {
+            if appState.isImporting {
+                let clamped = min(1.0, max(0.0, appState.importProgress))
+                ZStack {
+                    Color.black.opacity(0.45).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        Text(appState.importTitle)
+                            .font(.headline)
+                        ProgressView(value: clamped)
+                            .progressViewStyle(.linear)
+                        HStack {
+                            Text(appState.importStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 8)
+                            Text("\(Int((clamped * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(20)
+                    .frame(maxWidth: 320)
+                    .background(.regularMaterial)
+                    .clipShape(.rect(cornerRadius: 16))
+                }
+            } else if appState.isLaunching {
+                ZStack {
+                    Color.black.opacity(0.45).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text(appState.launchStatus)
+                            .font(.headline)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(24)
+                    .background(.regularMaterial)
+                    .clipShape(.rect(cornerRadius: 16))
+                }
+            }
         }
         .onOpenURL { url in
             appState.importFiles([url])

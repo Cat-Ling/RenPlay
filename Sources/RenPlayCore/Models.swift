@@ -92,6 +92,32 @@ public enum GameOrientation: String, Codable, Sendable, CaseIterable {
     case portrait
 }
 
+public struct CustomGameCategory: Codable, Sendable, Identifiable, Hashable {
+    public var id: String
+    public var name: String
+    public var hexColor: UInt32
+
+    public init(id: String, name: String, hexColor: UInt32) {
+        self.id = id
+        self.name = name
+        self.hexColor = hexColor
+    }
+
+    public static let defaultCategories: [CustomGameCategory] = [
+        CustomGameCategory(id: "blue", name: "Playing", hexColor: 0x0A84FF),
+        CustomGameCategory(id: "green", name: "Completed", hexColor: 0x30D158),
+        CustomGameCategory(id: "yellow", name: "Backlog", hexColor: 0xFFD60A),
+        CustomGameCategory(id: "pink", name: "Favorites", hexColor: 0xFF375F),
+        CustomGameCategory(id: "purple", name: "Paused", hexColor: 0xBF5AF2),
+        CustomGameCategory(id: "red", name: "Dropped", hexColor: 0xFF453A),
+    ]
+
+    public static let paletteHexColors: [UInt32] = [
+        0x0A84FF, 0x30D158, 0xFFD60A, 0xFF9F0A, 0xFF453A,
+        0xFF375F, 0xBF5AF2, 0x64D2FF, 0xAC8E68, 0x8E8E93,
+    ]
+}
+
 public enum GameCategory: String, Codable, Sendable, CaseIterable, Hashable {
     case red
     case blue
@@ -357,12 +383,26 @@ public struct GameEntry: Codable, Sendable, Identifiable, Hashable {
     // Name of the Saves/ and Backups/ subfolder; nil keeps the legacy id-based folder.
     public var saveIdentifier: String?
     public var gameVersion: String?
+
+    public var formattedVersion: String? {
+        gameVersion.flatMap { GameVersionFormatter.displayLabel(for: $0) }
+    }
     public var category: GameCategory?
+    public var categoryID: String?
     public var customCoverPath: String?
     public var customHeroPath: String?
     public var sizeBytes: Int64?
     public var dialogueSeenCount: Int?
     public var dialogueTotalCount: Int?
+
+    public var effectiveCategoryID: String? {
+        categoryID ?? category?.rawValue
+    }
+
+    public mutating func setCategoryID(_ newID: String?) {
+        categoryID = newID
+        category = newID.flatMap(GameCategory.init(rawValue:))
+    }
 
     public var dialogueProgressFraction: Double? {
         guard let seen = dialogueSeenCount, let total = dialogueTotalCount, total > 0 else { return nil }
@@ -383,6 +423,7 @@ public struct GameEntry: Codable, Sendable, Identifiable, Hashable {
         saveIdentifier: String? = nil,
         gameVersion: String? = nil,
         category: GameCategory? = nil,
+        categoryID: String? = nil,
         customCoverPath: String? = nil,
         customHeroPath: String? = nil,
         sizeBytes: Int64? = nil,
@@ -402,6 +443,7 @@ public struct GameEntry: Codable, Sendable, Identifiable, Hashable {
         self.saveIdentifier = saveIdentifier
         self.gameVersion = gameVersion
         self.category = category
+        self.categoryID = categoryID ?? category?.rawValue
         self.customCoverPath = customCoverPath
         self.customHeroPath = customHeroPath
         self.sizeBytes = sizeBytes
@@ -424,6 +466,7 @@ public struct GameEntry: Codable, Sendable, Identifiable, Hashable {
         saveIdentifier = try c.decodeIfPresent(String.self, forKey: .saveIdentifier)
         gameVersion = try c.decodeIfPresent(String.self, forKey: .gameVersion)
         category = try c.decodeIfPresent(GameCategory.self, forKey: .category)
+        categoryID = try c.decodeIfPresent(String.self, forKey: .categoryID) ?? category?.rawValue
         customCoverPath = try c.decodeIfPresent(String.self, forKey: .customCoverPath)
         customHeroPath = try c.decodeIfPresent(String.self, forKey: .customHeroPath)
         sizeBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeBytes)
@@ -772,10 +815,11 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var screenshotDestination: ScreenshotDestination
     public var gestures: GestureProfile
     public var smbFavoriteFolders: [SMBFavoriteFolder]
+    public var categories: [CustomGameCategory]
 
     public init(
         defaultEngineStrategy: EngineSelectionStrategy = .accurate,
-        autoBackupCount: Int = 5,
+        autoBackupCount: Int = 3,
         showOverlayByDefault: Bool = true,
         overlayOpacity: Double = 0.85,
         globalAllowNetwork: Bool = false,
@@ -798,7 +842,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
         virtualMouseSpeed: Double = 1.0,
         screenshotDestination: ScreenshotDestination = .documents,
         gestures: GestureProfile = GestureProfile(),
-        smbFavoriteFolders: [SMBFavoriteFolder] = []
+        smbFavoriteFolders: [SMBFavoriteFolder] = [],
+        categories: [CustomGameCategory] = CustomGameCategory.defaultCategories
     ) {
         self.defaultEngineStrategy = defaultEngineStrategy
         self.autoBackupCount = autoBackupCount
@@ -825,12 +870,13 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.screenshotDestination = screenshotDestination
         self.gestures = gestures
         self.smbFavoriteFolders = smbFavoriteFolders
+        self.categories = categories
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         defaultEngineStrategy = try c.decodeIfPresent(EngineSelectionStrategy.self, forKey: .defaultEngineStrategy) ?? .accurate
-        autoBackupCount = try c.decodeIfPresent(Int.self, forKey: .autoBackupCount) ?? 5
+        autoBackupCount = try c.decodeIfPresent(Int.self, forKey: .autoBackupCount) ?? 3
         showOverlayByDefault = try c.decodeIfPresent(Bool.self, forKey: .showOverlayByDefault) ?? true
         overlayOpacity = try c.decodeIfPresent(Double.self, forKey: .overlayOpacity) ?? 0.85
         globalAllowNetwork = try c.decodeIfPresent(Bool.self, forKey: .globalAllowNetwork) ?? false
@@ -854,5 +900,6 @@ public struct AppSettings: Codable, Sendable, Equatable {
         screenshotDestination = try c.decodeIfPresent(ScreenshotDestination.self, forKey: .screenshotDestination) ?? .documents
         gestures = try c.decodeIfPresent(GestureProfile.self, forKey: .gestures) ?? GestureProfile()
         smbFavoriteFolders = try c.decodeIfPresent([SMBFavoriteFolder].self, forKey: .smbFavoriteFolders) ?? []
+        categories = try c.decodeIfPresent([CustomGameCategory].self, forKey: .categories) ?? CustomGameCategory.defaultCategories
     }
 }
