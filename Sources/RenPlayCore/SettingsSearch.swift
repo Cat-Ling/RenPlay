@@ -324,7 +324,7 @@ public enum SettingsSearchCatalog {
             category: .storageAndTransfers,
             route: .scanImport,
             systemImage: "tray.and.arrow.down",
-            keywords: ["files app", "dropzone", "inbox", "documents", "import", "zip", "apk", "7z", "rar"]
+            keywords: ["files app", "dropzone", "inbox", "documents", "import", "zip", "apk", "ipa", "7z", "rar"]
         ),
 
         // Diagnostics & About

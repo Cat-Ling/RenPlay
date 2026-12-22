@@ -325,6 +325,79 @@ struct ArchiveExtractorTests {
         #expect(!FileManager.default.fileExists(atPath: outDir.appendingPathComponent("classes.dex").path))
     }
 
+    @Test("Extracts Ren'Py iOS IPA bundles and skips native iOS binary/framework bloat")
+    func extractRenPyIPA() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fm = FileManager.default
+
+        // 1. Standard renios IPA layout (Payload/<App>.app/base/game/...)
+        let ipaURL = dir.appendingPathComponent("MyGame-Release.ipa")
+        #expect(ArchiveExtractor.isSupportedArchive(ipaURL))
+        #expect(ArchiveExtractor.stripArchiveExtension(from: "MyGame-Release.ipa") == "MyGame-Release")
+
+        try ArchiveExtractor.createZip(
+            fromFiles: [
+                ("Payload/MyGame.app/base/game/options.rpy", Data("define config.name = \"Starfall Chronicles\"\ndefine config.version = \"Episode-9\"\n".utf8)),
+                ("Payload/MyGame.app/base/game/script.rpy", Data("label start:\n    \"Hi\"\n".utf8)),
+                ("Payload/MyGame.app/base/game/script_version.txt", Data("(8, 3, 2)\n".utf8)),
+                ("Payload/MyGame.app/base/renpy/vc_version.py", Data("version_tuple = (8, 3, 2, 0)\n".utf8)),
+                ("Payload/MyGame.app/MyGame", Data("MACHO_BIN".utf8)),
+                ("Payload/MyGame.app/Frameworks/MetalANGLE.framework/MetalANGLE", Data("FRAMEWORK".utf8)),
+                ("Payload/MyGame.app/base/lib/python3.12/os.pyc", Data("PYC".utf8)),
+                ("Payload/MyGame.app/base/renpy/loader.pyc", Data("PYC".utf8)),
+                ("Payload/MyGame.app/Info.plist", Data("PLIST".utf8)),
+                ("Payload/MyGame.app/_CodeSignature/CodeResources", Data("SIG".utf8)),
+            ],
+            to: ipaURL
+        )
+
+        let outDir = dir.appendingPathComponent("extracted_ipa", isDirectory: true)
+        try ArchiveExtractor.extractArchive(at: ipaURL, to: outDir)
+
+        #expect(fm.fileExists(atPath: outDir.appendingPathComponent("game/options.rpy").path))
+        #expect(fm.fileExists(atPath: outDir.appendingPathComponent("game/script.rpy").path))
+        #expect(fm.fileExists(atPath: outDir.appendingPathComponent("game/script_version.txt").path))
+        #expect(fm.fileExists(atPath: outDir.appendingPathComponent("renpy/vc_version.py").path))
+        #expect(!fm.fileExists(atPath: outDir.appendingPathComponent("MyGame").path))
+        #expect(!fm.fileExists(atPath: outDir.appendingPathComponent("Frameworks").path))
+        #expect(!fm.fileExists(atPath: outDir.appendingPathComponent("lib").path))
+        #expect(!fm.fileExists(atPath: outDir.appendingPathComponent("renpy/loader.pyc").path))
+        #expect(!fm.fileExists(atPath: outDir.appendingPathComponent("Info.plist").path))
+        #expect(!fm.fileExists(atPath: outDir.appendingPathComponent("_CodeSignature").path))
+
+        let store = LibraryStore(rootDir: dir.appendingPathComponent("store", isDirectory: true))
+        let imported = try store.importGameArchive(from: ipaURL)
+        #expect(imported.displayName == "Starfall Chronicles")
+        #expect(imported.gameVersion == "Episode-9")
+        #expect(imported.formattedVersion == "Episode 9")
+        #expect(imported.detectedEngineVersion == "8.3.2")
+
+        // 2. Direct Payload/<App>.app/game/ layout
+        let directIPA = dir.appendingPathComponent("DirectApp.ipa")
+        try ArchiveExtractor.createZip(
+            fromFiles: [("Payload/DirectApp.app/game/script.rpyc", Data("RPYC".utf8))],
+            to: directIPA
+        )
+        let directOut = dir.appendingPathComponent("extracted_direct", isDirectory: true)
+        try ArchiveExtractor.extractArchive(at: directIPA, to: directOut)
+        #expect(fm.fileExists(atPath: directOut.appendingPathComponent("game/script.rpyc").path))
+
+        // 3. Non-Ren'Py iOS IPA is rejected
+        let randomIPA = dir.appendingPathComponent("RandomApp.ipa")
+        try ArchiveExtractor.createZip(
+            fromFiles: [
+                ("Payload/RandomApp.app/RandomApp", Data("BIN".utf8)),
+                ("Payload/RandomApp.app/Info.plist", Data("PLIST".utf8)),
+                ("Payload/RandomApp.app/Assets.car", Data("CAR".utf8)),
+            ],
+            to: randomIPA
+        )
+        #expect(throws: GameImportError.self) {
+            _ = try store.importGameArchive(from: randomIPA)
+        }
+    }
+
     @Test("Rejects path traversal in archive entry names")
     func rejectTraversal() {
         #expect(throws: ArchiveError.self) {

@@ -46,13 +46,19 @@ public struct ZipEntryHeader: Sendable {
     public let isEncrypted: Bool
 }
 
+private enum ArchiveExtractionMode {
+    case standard
+    case apk
+    case ipa
+}
+
 private final class ArchiveCallbackContext {
-    let apkMode: Bool
+    let mode: ArchiveExtractionMode
     let progress: (@Sendable (Double, String) -> Void)?
     var unsafePath: String?
 
-    init(apkMode: Bool, progress: (@Sendable (Double, String) -> Void)?) {
-        self.apkMode = apkMode
+    init(mode: ArchiveExtractionMode, progress: (@Sendable (Double, String) -> Void)?) {
+        self.mode = mode
         self.progress = progress
     }
 }
@@ -90,7 +96,8 @@ private func cArchiveTransformCallback(
     }
 
     let finalRel: String
-    if ctx.apkMode {
+    switch ctx.mode {
+    case .apk:
         if isDir != 0 {
             return 1
         }
@@ -106,7 +113,15 @@ private func cArchiveTransformCallback(
         guard !finalRel.isEmpty else {
             return 1
         }
-    } else {
+    case .ipa:
+        if isDir != 0 {
+            return 1
+        }
+        guard let mapped = ArchiveExtractor.transformIPAPath(clean) else {
+            return 1
+        }
+        finalRel = mapped
+    case .standard:
         finalRel = clean
     }
 
@@ -139,7 +154,7 @@ private func cArchiveProgressCallback(
 
 public enum ArchiveExtractor {
     public static let supportedArchiveExtensions: Set<String> = [
-        "zip", "apk", "7z", "rar",
+        "zip", "apk", "ipa", "7z", "rar",
         "tar", "tgz", "gz", "tbz", "tbz2", "bz2",
         "txz", "xz", "tzst", "zst", "tlz", "lzma", "lz4",
         "cab", "iso", "lha", "lzh", "xar",
@@ -202,6 +217,41 @@ public enum ArchiveExtractor {
         return try extractZipEntryData(entry, from: handle)
     }
 
+    // Map a sanitized iOS .ipa archive path to a stripped Ren'Py layout, skipping native app bloat.
+    static func transformIPAPath(_ clean: String) -> String? {
+        let parts = clean.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.count >= 3,
+              parts[0].lowercased() == "payload",
+              parts[1].lowercased().hasSuffix(".app") else {
+            return nil
+        }
+        var rest = Array(parts.dropFirst(2))
+        if rest.first?.lowercased() == "base" {
+            rest.removeFirst()
+        } else if rest.count >= 3,
+                  rest[0].lowercased() == "contents",
+                  rest[1].lowercased() == "resources",
+                  rest[2].lowercased() == "autorun" {
+            rest.removeFirst(3)
+        }
+        guard !rest.isEmpty else { return nil }
+
+        let top = rest[0].lowercased()
+        if top == "game", rest.count >= 2 {
+            return (["game"] + rest.dropFirst().map(String.init)).joined(separator: "/")
+        }
+        if top == "script_version.txt", rest.count == 1 {
+            return "script_version.txt"
+        }
+        if top == "renpy", rest.count == 2 {
+            let fileName = rest[1].lowercased()
+            if fileName == "vc_version.py" || fileName == "__init__.py" || fileName == "script_version.txt" {
+                return "renpy/\(fileName)"
+            }
+        }
+        return nil
+    }
+
     public static func extractZip(
         at zipURL: URL,
         to destination: URL,
@@ -209,14 +259,14 @@ public enum ArchiveExtractor {
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) throws {
         do {
-            try streamExtractWithLibarchive(at: zipURL, to: destination, apkMode: false, password: password, progress: progress)
+            try streamExtractWithLibarchive(at: zipURL, to: destination, mode: .standard, password: password, progress: progress)
         } catch let err as ArchiveError {
             switch err {
             case .unsafePath, .encryptedArchive, .wrongArchivePassword:
                 throw err
             default:
                 if hasPKZipSignature(at: zipURL) {
-                    try extractZipStreamingFallback(at: zipURL, to: destination, apkMode: false, progress: progress)
+                    try extractZipStreamingFallback(at: zipURL, to: destination, mode: .standard, progress: progress)
                 } else {
                     throw err
                 }
@@ -232,14 +282,37 @@ public enum ArchiveExtractor {
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) throws {
         do {
-            try streamExtractWithLibarchive(at: apkURL, to: destination, apkMode: true, password: password, progress: progress)
+            try streamExtractWithLibarchive(at: apkURL, to: destination, mode: .apk, password: password, progress: progress)
         } catch let err as ArchiveError {
             switch err {
             case .unsafePath, .encryptedArchive, .wrongArchivePassword:
                 throw err
             default:
                 if hasPKZipSignature(at: apkURL) {
-                    try extractZipStreamingFallback(at: apkURL, to: destination, apkMode: true, progress: progress)
+                    try extractZipStreamingFallback(at: apkURL, to: destination, mode: .apk, progress: progress)
+                } else {
+                    throw err
+                }
+            }
+        }
+    }
+
+    // Extract a Ren'Py iOS IPA by keeping game/ and version metadata while skipping native binaries/frameworks.
+    public static func extractRenPyIPA(
+        at ipaURL: URL,
+        to destination: URL,
+        password: String? = nil,
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) throws {
+        do {
+            try streamExtractWithLibarchive(at: ipaURL, to: destination, mode: .ipa, password: password, progress: progress)
+        } catch let err as ArchiveError {
+            switch err {
+            case .unsafePath, .encryptedArchive, .wrongArchivePassword:
+                throw err
+            default:
+                if hasPKZipSignature(at: ipaURL) {
+                    try extractZipStreamingFallback(at: ipaURL, to: destination, mode: .ipa, progress: progress)
                 } else {
                     throw err
                 }
@@ -318,11 +391,15 @@ public enum ArchiveExtractor {
             try extractRenPyAPK(at: archiveURL, to: destination, password: password, progress: progress)
             return
         }
+        if lower.hasSuffix(".ipa") {
+            try extractRenPyIPA(at: archiveURL, to: destination, password: password, progress: progress)
+            return
+        }
         if lower.hasSuffix(".zip") {
             try extractZip(at: archiveURL, to: destination, password: password, progress: progress)
             return
         }
-        try streamExtractWithLibarchive(at: archiveURL, to: destination, apkMode: false, password: password, progress: progress)
+        try streamExtractWithLibarchive(at: archiveURL, to: destination, mode: .standard, password: password, progress: progress)
     }
 
     public static func createZip(fromFiles files: [(relativePath: String, data: Data)], to destination: URL) throws {
@@ -453,11 +530,11 @@ public enum ArchiveExtractor {
     private static func streamExtractWithLibarchive(
         at archiveURL: URL,
         to destination: URL,
-        apkMode: Bool,
+        mode: ArchiveExtractionMode,
         password: String? = nil,
         progress: (@Sendable (Double, String) -> Void)?
     ) throws {
-        let cbCtx = ArchiveCallbackContext(apkMode: apkMode, progress: progress)
+        let cbCtx = ArchiveCallbackContext(mode: mode, progress: progress)
         let unmanaged = Unmanaged.passRetained(cbCtx)
         defer { unmanaged.release() }
 
@@ -527,7 +604,7 @@ public enum ArchiveExtractor {
     private static func extractZipStreamingFallback(
         at zipURL: URL,
         to destination: URL,
-        apkMode: Bool,
+        mode: ArchiveExtractionMode,
         progress: (@Sendable (Double, String) -> Void)?
     ) throws {
         let handle = try FileHandle(forReadingFrom: zipURL)
@@ -549,7 +626,8 @@ public enum ArchiveExtractor {
             guard !clean.isEmpty else { continue }
 
             let outRel: String
-            if apkMode {
+            switch mode {
+            case .apk:
                 if entry.isDirectory { continue }
                 guard clean.hasPrefix("assets/") else { continue }
                 let rel = String(clean.dropFirst("assets/".count))
@@ -559,7 +637,11 @@ public enum ArchiveExtractor {
                 }
                 outRel = parts.joined(separator: "/")
                 guard !outRel.isEmpty else { continue }
-            } else {
+            case .ipa:
+                if entry.isDirectory { continue }
+                guard let mapped = transformIPAPath(clean) else { continue }
+                outRel = mapped
+            case .standard:
                 outRel = clean
             }
 

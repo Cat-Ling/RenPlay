@@ -890,7 +890,7 @@ final class LocalWiFiUploadServer {
     </head>
     <body>
       <h2>RenPlay Wi-Fi Transfer</h2>
-      <p>Supports .zip, .apk, .7z, .rar, .tar.xz, .tar.zst, and .tar.bz2 archives.</p>
+      <p>Supports .zip, .apk, .ipa, .7z, .rar, .tar.xz, .tar.zst, and .tar.bz2 archives.</p>
       <div id="drop" class="drop">
         <div>Drop game archives here or choose files</div>
         <input id="file" type="file" multiple hidden>
@@ -1206,7 +1206,7 @@ struct URLDownloadSheetView: View {
                 } header: {
                     Text("Archive URL")
                 } footer: {
-                    Text("Supports direct links to .zip, .7z, .rar, .apk, .tar.xz, .tar.zst, and .tar.gz files.")
+                    Text("Supports direct links to .zip, .7z, .rar, .apk, .ipa, .tar.xz, .tar.zst, and .tar.gz files.")
                 }
 
                 Section {

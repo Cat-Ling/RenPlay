@@ -152,7 +152,7 @@ public final class LibraryStore: @unchecked Sendable {
             let instructions = """
             RenPlay Import & File Access
             ----------------------------
-            Drop .zip, .7z, .rar, .apk, .tar.gz, .tar.xz, .tar.zst, .tar.bz2 archives or unpacked Ren'Py game folders into:
+            Drop .zip, .7z, .rar, .apk, .ipa, .tar.gz, .tar.xz, .tar.zst, .tar.bz2 archives or unpacked Ren'Py game folders into:
             - Documents/Import/
             - Documents/ (this folder)
             - Documents/RenPlay/Import/

@@ -15,7 +15,7 @@
 ## Features
 
 - **Multi-version engine matching**: Automatic Ren'Py version detection from `vc_version.py`, `__init__.py`, `script_version.txt`, `lib/`, `cache/*.rpyb`, or `.rpyc` headers, with per-game engine pinning.
-- **Direct archive & folder import**: Supports `.zip` (including ZIP64 and Deflate/Zstandard/LZMA), `.7z`, `.rar`, `.tar.*`, `.apk`, folder import, Files app dropzone scanning, HTTP URL download, and browser-based Wi-Fi Transfer.
+- **Direct archive & folder import**: Supports `.zip` (including ZIP64 and Deflate/Zstandard/LZMA), `.7z`, `.rar`, `.tar.*`, `.apk`, `.ipa` (extracting `Payload/*.app/base/game` or `Payload/*.app/game` while skipping native iOS binaries/frameworks), folder import, Files app dropzone scanning, HTTP URL download, and browser-based Wi-Fi Transfer.
 - **SMB streaming**: Browse SMBv2/v3 network shares, index loose assets and `.rpa` byte ranges into `.renplay_smb_index.tsv`, verify remote accessibility before launch, and play directly over Wi-Fi without downloading full game packs.
 - **Direct save launch & Save Manager**: Resume the newest save slot from a game page or tap any save card to launch directly into that save; keep Kept Saves across delete/re-import, manage ZIP backups, and relink Save Folders.
 - **Mobile controls & multi-touch gestures**: Passthrough In-Game Overlay, toggleable Quick Bar (Rollback, Keyboard, Toggle Skip, Quick Save), Virtual Mouse trackpad with vector pointer, native iOS keyboard bridge with Esc/Ctrl/Alt modifiers, and customizable multi-finger tap/swipe gestures.
