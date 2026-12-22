@@ -9,7 +9,7 @@ RenPlay launches unmodified Ren'Py games inside an iOS/iPadOS process without JI
    - `EngineSelector.selectEngine(detected:available:strategy:)` matches either the closest bundled version in the same major branch (`.accurate`) or the newest in that branch (`.latest`), unless overridden per game via `GameSettings.engineMode`.
 2. **Pre-Launch Setup ([EngineLauncher.swift](../Sources/RenPlay/EngineLauncher.swift))**:
    - Unpacks the selected engine script pack (`BundleResources/Engines/<version>.zip`) into `Library/Application Support/RenPlay/Engines/<version>/` on first run (stamped by `.ready_<sha256>`).
-   - Syncs `base/main.py` and `base/renpy/common/99renplay_overrides.rpy` from `engineMainScript` / `runtimeOverridesScript` and deletes stale compiled `.pyc` / `.rpyc` / `.rpyb` files so edits apply cleanly.
+   - Syncs `base/main.py` and `base/renpy/common/99renplay_overrides.rpy` from the app bundle's packaged scripts and deletes stale compiled `.pyc` / `.rpyc` / `.rpyb` files so edits apply cleanly.
    - Creates `Save`, `Log`, and shared `_multipersistent` directories, removes stale `_reload-1.save` / `_reload-2.save` mobile suspend snapshots, and optionally writes a rotated ZIP backup (`autoBackupCount`).
    - If the game has an `SMBGameSource`, verifies share/directory/index accessibility (`SMBClient.verifyRemoteGameAccessible`) and initializes `csmb_mount` (`renplay_configure_smb_mount`) before hiding SwiftUI windows or entering Python.
    - Verifies local game folders exist and contain Ren'Py content before hiding SwiftUI windows or calling `dlopen`.

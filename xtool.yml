@@ -8,3 +8,5 @@ resources:
   - BundleResources/Engines
   - Resources/Give-to-AI-with-logs.txt
   - BundleResources/TheQuestionDemo.zip
+  - scripts/engine_main.py
+  - scripts/99renplay_overrides.rpy

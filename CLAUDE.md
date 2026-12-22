@@ -20,6 +20,6 @@ xtool dev build --ipa -c release
 
 ## Key Reminders
 
-- Keep `scripts/engine_main.py` and `scripts/99renplay_overrides.rpy` byte-identical to their embedded strings in [EngineLauncher.swift](Sources/RenPlay/EngineLauncher.swift) and compatible with both Python 2.7 (Ren'Py 7.8.7) and Python 3.x (Ren'Py 8.x).
+- Edit `scripts/engine_main.py` and `scripts/99renplay_overrides.rpy` in one place only (they are bundled via `xtool.yml` and loaded by [EngineLauncher.swift](Sources/RenPlay/EngineLauncher.swift)) and keep them compatible with both Python 2.7 (Ren'Py 7.8.7) and Python 3.x (Ren'Py 8.x).
 - Keep `RenPlayCore` and `CSMB2` testable on Linux without UIKit dependencies.
 - Keep `check_docs_and_ai_guide.py` and `swift test --filter RenPlayCoreTests` passing before committing or triggering [build-ipa.yml](.github/workflows/build-ipa.yml).

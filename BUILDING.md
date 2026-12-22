@@ -29,7 +29,7 @@ xtool dev build --ipa -c release
 2. Links upstream prebuilt static archives (`librenpython`, `libpython*`, `libSDL2`/`libSDL3`, `SDL2_image`/`SDL3_image`, `freetype`, FFmpeg libraries, `webp`, etc.) into a dynamic `renpy<major>_<minor>_<patch>.framework` exporting `renplay_launch`.
 3. Injects [scripts/engine_main.py](scripts/engine_main.py) (`base/main.py`) and [scripts/99renplay_overrides.rpy](scripts/99renplay_overrides.rpy) (`base/renpy/common/99renplay_overrides.rpy`) into the runtime `.zip`.
 
-At app runtime, [EngineLauncher.swift](Sources/RenPlay/EngineLauncher.swift) also syncs `engineMainScript` and `runtimeOverridesScript` directly into cached unpacked engine folders on first launch, so Python override updates do not wait on rebuilding the binary engine release packs.
+At app runtime, [EngineLauncher.swift](Sources/RenPlay/EngineLauncher.swift) also syncs the bundled `scripts/engine_main.py` and `scripts/99renplay_overrides.rpy` directly from the app bundle into cached unpacked engine folders on launch, so Python override updates do not wait on rebuilding the binary engine release packs.
 
 ## Continuous Integration Workflows
 

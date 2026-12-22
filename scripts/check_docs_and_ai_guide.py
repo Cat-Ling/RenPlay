@@ -107,23 +107,20 @@ def check_ai_guide(code_corpus: str) -> None:
 
 def check_script_parity() -> None:
     launcher_text = ENGINE_LAUNCHER_SWIFT.read_text(encoding="utf-8")
+    xtool_text = XTOOL_YML.read_text(encoding="utf-8")
 
-    m_main = re.search(r'private static let engineMainScript = #"""\n(.*?)\n    """#', launcher_text, re.S)
-    check(m_main is not None, "EngineLauncher.engineMainScript block present")
-    if m_main:
-        embedded_main = textwrap.dedent(m_main.group(1)).rstrip("\n")
-        file_main = (ROOT / "scripts/engine_main.py").read_text(encoding="utf-8").rstrip("\n")
-        check(embedded_main == file_main, "EngineLauncher.engineMainScript matches scripts/engine_main.py")
-        ast.parse(file_main)
+    file_main = (ROOT / "scripts/engine_main.py").read_text(encoding="utf-8")
+    ast.parse(file_main)
+    check("scripts/engine_main.py" in xtool_text, "xtool.yml bundles scripts/engine_main.py")
+    check('"engine_main"' in launcher_text, "EngineLauncher loads bundled engine_main.py")
+    check("private static let engineMainScript =" not in launcher_text, "EngineLauncher has no duplicated engineMainScript literal")
 
-    m_ov = re.search(r'private static let runtimeOverridesScript = #"""\n(.*?)\n    """#', launcher_text, re.S)
-    check(m_ov is not None, "EngineLauncher.runtimeOverridesScript block present")
-    if m_ov:
-        embedded_ov = textwrap.dedent(m_ov.group(1)).rstrip("\n")
-        file_ov = (ROOT / "scripts/99renplay_overrides.rpy").read_text(encoding="utf-8").rstrip("\n")
-        check(embedded_ov == file_ov, "EngineLauncher.runtimeOverridesScript matches scripts/99renplay_overrides.rpy")
-        ov_py = re.split(r"init 999 python(?:\s+hide)?:\n", file_ov, maxsplit=1)[1]
-        ast.parse(textwrap.dedent(ov_py))
+    file_ov = (ROOT / "scripts/99renplay_overrides.rpy").read_text(encoding="utf-8")
+    ov_py = re.split(r"init 999 python(?:\s+hide)?:\n", file_ov, maxsplit=1)[1]
+    ast.parse(textwrap.dedent(ov_py))
+    check("scripts/99renplay_overrides.rpy" in xtool_text, "xtool.yml bundles scripts/99renplay_overrides.rpy")
+    check('"99renplay_overrides"' in launcher_text, "EngineLauncher loads bundled 99renplay_overrides.rpy")
+    check("private static let runtimeOverridesScript =" not in launcher_text, "EngineLauncher has no duplicated runtimeOverridesScript literal")
 
 
 def check_docs_links_and_vars(code_corpus: str) -> None:
