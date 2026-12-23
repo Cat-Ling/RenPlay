@@ -14,10 +14,11 @@ init 999 python hide:
     import types as _renplay_types
     import uuid as _renplay_uuid
 
-    _rt_mod = _renplay_sys.modules.get("_renplay_bridge_runtime")
+    _rt_mod_name = str("_renplay_bridge_runtime")
+    _rt_mod = _renplay_sys.modules.get(_rt_mod_name)
     if _rt_mod is None:
-        _rt_mod = _renplay_types.ModuleType("_renplay_bridge_runtime")
-        _renplay_sys.modules["_renplay_bridge_runtime"] = _rt_mod
+        _rt_mod = _renplay_types.ModuleType(_rt_mod_name)
+        _renplay_sys.modules[_rt_mod_name] = _rt_mod
 
     def _renplay_normalize_slot(raw_slot):
         s = (raw_slot or "").strip()
@@ -53,15 +54,15 @@ init 999 python hide:
 
     _renplay_safe_mode = _renplay_os.environ.get("RENPY_SAFE_MODE") == "1"
     if _norm_autoload:
-        _renplay_os.environ["RENPY_AUTO_LOAD"] = _norm_autoload
-        _renplay_os.environ["RENPY_SKIP_SPLASHSCREEN"] = "1"
+        _renplay_os.environ[str("RENPY_AUTO_LOAD")] = str(_norm_autoload)
+        _renplay_os.environ[str("RENPY_SKIP_SPLASHSCREEN")] = str("1")
     else:
-        _renplay_os.environ.pop("RENPY_AUTO_LOAD", None)
+        _renplay_os.environ.pop(str("RENPY_AUTO_LOAD"), None)
 
     def _renplay_clear_autoload():
         _state["pending_autoload"] = ""
-        _renplay_os.environ.pop("RENPY_AUTO_LOAD", None)
-        _renplay_os.environ.pop("RENPY_SKIP_SPLASHSCREEN", None)
+        _renplay_os.environ.pop(str("RENPY_AUTO_LOAD"), None)
+        _renplay_os.environ.pop(str("RENPY_SKIP_SPLASHSCREEN"), None)
 
     try:
         if _renplay_clear_autoload not in config.after_load_callbacks:
@@ -252,12 +253,12 @@ init 999 python hide:
         _renplay_c_consume_key.argtypes = [_renplay_ctypes.c_char_p, _renplay_ctypes.c_size_t]
         _renplay_c_consume_key.restype = _renplay_ctypes.c_int
 
-        _renplay_c_report_stats = getattr(_renplay_self_lib, "renplay_bridge_report_stats", None)
+        _renplay_c_report_stats = getattr(_renplay_self_lib, str("renplay_bridge_report_stats"), None)
         if _renplay_c_report_stats is not None:
             _renplay_c_report_stats.argtypes = [_renplay_ctypes.c_int, _renplay_ctypes.c_int]
             _renplay_c_report_stats.restype = None
 
-        _renplay_c_consume_mouse = getattr(_renplay_self_lib, "renplay_bridge_consume_mouse_event", None)
+        _renplay_c_consume_mouse = getattr(_renplay_self_lib, str("renplay_bridge_consume_mouse_event"), None)
         if _renplay_c_consume_mouse is not None:
             _renplay_c_consume_mouse.argtypes = [
                 _renplay_ctypes.POINTER(_renplay_ctypes.c_float),
@@ -267,32 +268,32 @@ init 999 python hide:
             ]
             _renplay_c_consume_mouse.restype = _renplay_ctypes.c_int
 
-        _renplay_c_consume_rpc = getattr(_renplay_self_lib, "renplay_bridge_consume_rpc", None)
+        _renplay_c_consume_rpc = getattr(_renplay_self_lib, str("renplay_bridge_consume_rpc"), None)
         if _renplay_c_consume_rpc is not None:
             _renplay_c_consume_rpc.argtypes = [_renplay_ctypes.c_char_p, _renplay_ctypes.c_size_t]
             _renplay_c_consume_rpc.restype = _renplay_ctypes.c_int
 
-        _renplay_c_post_rpc_reply = getattr(_renplay_self_lib, "renplay_bridge_post_rpc_reply", None)
+        _renplay_c_post_rpc_reply = getattr(_renplay_self_lib, str("renplay_bridge_post_rpc_reply"), None)
         if _renplay_c_post_rpc_reply is not None:
             _renplay_c_post_rpc_reply.argtypes = [_renplay_ctypes.c_char_p]
             _renplay_c_post_rpc_reply.restype = None
 
-        _renplay_c_get_ss_mode = getattr(_renplay_self_lib, "renplay_bridge_get_screenshot_mode", None)
+        _renplay_c_get_ss_mode = getattr(_renplay_self_lib, str("renplay_bridge_get_screenshot_mode"), None)
         if _renplay_c_get_ss_mode is not None:
             _renplay_c_get_ss_mode.argtypes = []
             _renplay_c_get_ss_mode.restype = _renplay_ctypes.c_int
 
-        _renplay_c_on_ss_saved = getattr(_renplay_self_lib, "renplay_bridge_on_screenshot_saved", None)
+        _renplay_c_on_ss_saved = getattr(_renplay_self_lib, str("renplay_bridge_on_screenshot_saved"), None)
         if _renplay_c_on_ss_saved is not None:
             _renplay_c_on_ss_saved.argtypes = [_renplay_ctypes.c_char_p, _renplay_ctypes.c_int]
             _renplay_c_on_ss_saved.restype = None
 
-        _renplay_c_suppress_touch = getattr(_renplay_self_lib, "renplay_bridge_should_suppress_touch_mouse", None)
+        _renplay_c_suppress_touch = getattr(_renplay_self_lib, str("renplay_bridge_should_suppress_touch_mouse"), None)
         if _renplay_c_suppress_touch is not None:
             _renplay_c_suppress_touch.argtypes = []
             _renplay_c_suppress_touch.restype = _renplay_ctypes.c_int
 
-        _renplay_c_notify_ready = getattr(_renplay_self_lib, "renplay_bridge_notify_engine_ready", None)
+        _renplay_c_notify_ready = getattr(_renplay_self_lib, str("renplay_bridge_notify_engine_ready"), None)
         if _renplay_c_notify_ready is not None:
             _renplay_c_notify_ready.argtypes = []
             _renplay_c_notify_ready.restype = None

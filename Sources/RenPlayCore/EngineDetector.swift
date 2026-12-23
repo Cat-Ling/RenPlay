@@ -56,39 +56,68 @@ public enum RenPyVersionDetector {
         }
 
         let initPath = gameRoot.appendingPathComponent("renpy/__init__.py")
-        if let text = try? String(contentsOf: initPath, encoding: .utf8),
-           let ver = parseVersionTuple(in: text) {
-            return DetectedVersion(version: ver, source: .renpyInitPy)
-        }
 
+        // Gather runtime major hints before inspecting __init__.py or script_version.txt so
+        // dual-branch 7.5-7.6 / 8.0-8.1 files and stale script_version.txt stamps resolve accurately.
+        let libDir = gameRoot.appendingPathComponent("lib")
+        let libHint: Int? = (try? fm.contentsOfDirectory(atPath: libDir.path))
+            .flatMap { majorHint(fromRuntimeEntries: $0) }
+
+        let gameSubdir = gameRoot.appendingPathComponent("game")
+        let cacheDir = gameSubdir.appendingPathComponent("cache")
+        let cacheHint: Int? = (try? fm.contentsOfDirectory(atPath: cacheDir.path))
+            .flatMap { majorHint(fromCacheFileNames: $0) }
+
+        let hintURL = gameRoot.appendingPathComponent(remoteHintFileName)
+        let remoteHint: Int? = (try? String(contentsOf: hintURL, encoding: .utf8))
+            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+
+        let runtimeMajor = libHint ?? cacheHint ?? remoteHint
+
+        var scriptVersion: SemVer?
         let scriptVerCandidates = [
+            gameRoot.appendingPathComponent("game/script_version.txt"),
             gameRoot.appendingPathComponent("renpy/script_version.txt"),
             gameRoot.appendingPathComponent("script_version.txt"),
-            gameRoot.appendingPathComponent("game/script_version.txt"),
         ]
         for candidate in scriptVerCandidates {
             if let text = try? String(contentsOf: candidate, encoding: .utf8),
                let ver = parseScriptVersion(in: text) {
-                return DetectedVersion(version: ver, source: .scriptVersionTxt)
+                scriptVersion = ver
+                break
             }
         }
 
-        let libDir = gameRoot.appendingPathComponent("lib")
-        if let entries = try? fm.contentsOfDirectory(atPath: libDir.path),
-           let major = majorHint(fromRuntimeEntries: entries) {
+        if let text = try? String(contentsOf: initPath, encoding: .utf8) {
+            let tuples = parseAllVersionTuples(in: text)
+            if tuples.count == 1 {
+                return DetectedVersion(version: tuples[0], source: .renpyInitPy)
+            } else if tuples.count > 1 {
+                let resolvedMajor = runtimeMajor ?? scriptVersion?.major ?? {
+                    let scanDir = fm.fileExists(atPath: gameSubdir.path) ? gameSubdir : gameRoot
+                    return inferMajorFromRpycDirectory(scanDir)?.majorHint
+                }()
+                if let major = resolvedMajor,
+                   let match = tuples.first(where: { $0.major == major }) {
+                    return DetectedVersion(version: match, source: .renpyInitPy)
+                }
+                if let newest = tuples.max() {
+                    return DetectedVersion(version: newest, source: .renpyInitPy)
+                }
+            }
+        }
+
+        if let scriptVersion, runtimeMajor == nil || runtimeMajor == scriptVersion.major {
+            return DetectedVersion(version: scriptVersion, source: .scriptVersionTxt)
+        }
+
+        if let major = libHint {
             return DetectedVersion(version: nil, majorHint: major, source: .runtimeLibDir)
         }
-
-        let gameSubdir = gameRoot.appendingPathComponent("game")
-        let cacheDir = gameSubdir.appendingPathComponent("cache")
-        if let entries = try? fm.contentsOfDirectory(atPath: cacheDir.path),
-           let major = majorHint(fromCacheFileNames: entries) {
+        if let major = cacheHint {
             return DetectedVersion(version: nil, majorHint: major, source: .cacheFileName)
         }
-
-        let hintURL = gameRoot.appendingPathComponent(remoteHintFileName)
-        if let text = try? String(contentsOf: hintURL, encoding: .utf8),
-           let major = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        if let major = remoteHint {
             return DetectedVersion(version: nil, majorHint: major, source: .remoteListing)
         }
 
@@ -336,26 +365,37 @@ public enum RenPyVersionDetector {
     }
 
     static func parseVersionTuple(in text: String) -> SemVer? {
-        // Ren'Py <= 8.1 writes version_tuple; 8.2+ vc_version.py only carries version = '8.x.y.build'.
+        parseAllVersionTuples(in: text).first
+    }
+
+    static func parseAllVersionTuples(in text: String) -> [SemVer] {
+        // Ren'Py <= 8.1 writes version_tuple (and 7.5-7.6 / 8.0-8.1 contain both PY2 and PY3 branches);
+        // 8.2+ vc_version.py only carries version = '8.x.y.build'.
         let patterns = [
             #"version_tuple\s*=\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)"#,
             #"(?m)^\s*version\s*=\s*u?['"](\d+)\.(\d+)\.(\d+)"#,
         ]
+        var results: [SemVer] = []
+        var seen = Set<SemVer>()
+        let fullRange = NSRange(text.startIndex..., in: text)
         for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern),
-                  let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-                  match.numberOfRanges >= 4 else {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else {
                 continue
             }
-            func intAt(_ idx: Int) -> Int? {
-                guard let r = Range(match.range(at: idx), in: text) else { return nil }
-                return Int(text[r])
-            }
-            if let maj = intAt(1), let min = intAt(2), let pat = intAt(3) {
-                return SemVer(major: maj, minor: min, patch: pat)
+            for match in regex.matches(in: text, range: fullRange) where match.numberOfRanges >= 4 {
+                func intAt(_ idx: Int) -> Int? {
+                    guard let r = Range(match.range(at: idx), in: text) else { return nil }
+                    return Int(text[r])
+                }
+                if let maj = intAt(1), let min = intAt(2), let pat = intAt(3) {
+                    let ver = SemVer(major: maj, minor: min, patch: pat)
+                    if seen.insert(ver).inserted {
+                        results.append(ver)
+                    }
+                }
             }
         }
-        return nil
+        return results
     }
 
     static func parseScriptVersion(in text: String) -> SemVer? {
@@ -390,6 +430,7 @@ public enum RenPyVersionDetector {
             return nil
         }
         var probed = 0
+        var sawPy2Pickle = false
         while let item = enumerator.nextObject() as? URL {
             let ext = item.pathExtension.lowercased()
             guard ext == "rpyc" || ext == "rpymc" else { continue }
@@ -400,8 +441,14 @@ public enum RenPyVersionDetector {
                   let inflated = try? ZlibCodec.inflate(compressed, rawDeflate: false),
                   inflated.count >= 2, inflated[0] == 0x80 else { continue }
             // Pickle protocol 3+ only exists on Python 3 (Ren'Py 8.x); Python 2 tops out at protocol 2 (Ren'Py 7.x).
-            let major = inflated[1] >= 3 ? 8 : 7
-            return DetectedVersion(version: nil, majorHint: major, source: .rpycHeader)
+            // Scan all probed files so a single protocol-2 file doesn't shadow a protocol-3 file.
+            if inflated[1] >= 3 {
+                return DetectedVersion(version: nil, majorHint: 8, source: .rpycHeader)
+            }
+            sawPy2Pickle = true
+        }
+        if sawPy2Pickle {
+            return DetectedVersion(version: nil, majorHint: 7, source: .rpycHeader)
         }
         return nil
     }

@@ -476,6 +476,7 @@ private struct SMBShareListView: View {
 
     @State private var shares: [SMBShareInfo] = []
     @State private var isLoading = true
+    @State private var hasLoaded = false
     @State private var errorMessage: String?
     @State private var showHiddenShares = false
     @State private var showManualShareAlert = false
@@ -638,24 +639,36 @@ private struct SMBShareListView: View {
             Button("Cancel", role: .cancel) {}
         }
         .refreshable {
-            await loadShares()
+            await loadShares(showSpinner: false)
         }
         .task {
-            await loadShares()
+            guard !hasLoaded else { return }
+            await loadShares(showSpinner: true)
         }
     }
 
-    private func loadShares() async {
-        isLoading = true
+    private func loadShares(showSpinner: Bool = true) async {
+        let start = ContinuousClock.now
+        if showSpinner && shares.isEmpty {
+            isLoading = true
+        }
         errorMessage = nil
         do {
             shares = try await Task.detached(priority: .userInitiated) {
                 try SMBClient.listShares(server: server, password: password)
             }.value
+            hasLoaded = true
             isLoading = false
         } catch {
             isLoading = false
             errorMessage = error.localizedDescription
+        }
+        if !showSpinner {
+            let elapsed = start.duration(to: .now)
+            let minDwell: Duration = .milliseconds(250)
+            if elapsed < minDwell {
+                try? await Task.sleep(for: minDwell - elapsed)
+            }
         }
     }
 }
@@ -671,13 +684,22 @@ private struct SMBFolderBrowserView: View {
     @State private var items: [SMBRemoteItem] = []
     @State private var searchText = ""
     @State private var isLoading = true
+    @State private var hasLoaded = false
     @State private var errorMessage: String?
     @State private var archivePendingImport: SMBRemoteItem?
 
+    @AppStorage("renplay.smb.sortOption") private var sortOptionRaw: String = SMBBrowserSortOption.name.rawValue
+    @AppStorage("renplay.smb.sortAscending") private var sortAscending: Bool = true
+    @AppStorage("renplay.smb.foldersOnTop") private var foldersOnTop: Bool = true
+
+    private var sortOption: SMBBrowserSortOption {
+        SMBBrowserSortOption(rawValue: sortOptionRaw) ?? .name
+    }
+
     private var filteredItems: [SMBRemoteItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return items }
-        return items.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        let matching = query.isEmpty ? items : items.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        return SMBBrowserSortOption.sort(matching, by: sortOption, ascending: sortAscending, foldersOnTop: foldersOnTop)
     }
 
     private var looksLikeGameHere: Bool {
@@ -766,7 +788,19 @@ private struct SMBFolderBrowserView: View {
                                 )
                             } label: {
                                 HStack {
-                                    Label(item.name, systemImage: "folder.fill")
+                                    Label {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.name)
+                                                .lineLimit(1)
+                                            if let modified = item.modifiedAt {
+                                                Text(modified.formatted(date: .abbreviated, time: .shortened))
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    } icon: {
+                                        Image(systemName: "folder.fill")
+                                    }
                                     if appState.isFavoriteSMBFolder(serverID: server.id, share: share, path: item.relativePath) {
                                         Spacer()
                                         Image(systemName: "star.fill")
@@ -800,17 +834,19 @@ private struct SMBFolderBrowserView: View {
                                 } label: {
                                     HStack {
                                         Label {
-                                            Text(item.name)
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(item.name)
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Text(fileMetadataLine(for: item))
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
                                         } icon: {
                                             Image(systemName: "doc.zipper")
                                                 .foregroundStyle(.tint)
                                         }
                                         Spacer()
-                                        Text(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
                                         Image(systemName: "arrow.down.circle")
                                             .font(.subheadline)
                                             .foregroundStyle(.tint)
@@ -824,13 +860,19 @@ private struct SMBFolderBrowserView: View {
                                 }
                             } else {
                                 HStack {
-                                    Label(item.name, systemImage: "doc")
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                    Label {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.name)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                            Text(fileMetadataLine(for: item))
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                    } icon: {
+                                        Image(systemName: "doc")
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                         }
@@ -842,10 +884,46 @@ private struct SMBFolderBrowserView: View {
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "Filter folders & files")
         .refreshable {
-            await loadDirectory()
+            await loadDirectory(showSpinner: false)
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Menu {
+                    ForEach(SMBBrowserSortOption.allCases) { option in
+                        Button {
+                            if sortOption == option {
+                                sortAscending.toggle()
+                            } else {
+                                sortOptionRaw = option.rawValue
+                                sortAscending = option.defaultAscending
+                            }
+                        } label: {
+                            if sortOption == option {
+                                Label(option.displayName, systemImage: sortAscending ? "chevron.up" : "chevron.down")
+                            } else {
+                                Text(option.displayName)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        foldersOnTop.toggle()
+                    } label: {
+                        if foldersOnTop {
+                            Label("Folders on Top", systemImage: "checkmark")
+                        } else {
+                            Text("Folders on Top")
+                        }
+                    }
+                    Divider()
+                    Button("Refresh", systemImage: "arrow.clockwise") {
+                        Task { await loadDirectory(showSpinner: false) }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down.circle")
+                }
+                .accessibilityLabel("Sort")
+
                 Button {
                     appState.toggleFavoriteSMBFolder(
                         server: server,
@@ -909,21 +987,41 @@ private struct SMBFolderBrowserView: View {
             Text("'\(item.name)' (\(sizeText)) will be downloaded to your device and extracted into your library.")
         }
         .task {
-            await loadDirectory()
+            guard !hasLoaded else { return }
+            await loadDirectory(showSpinner: true)
         }
     }
 
-    private func loadDirectory() async {
-        isLoading = true
+    private func fileMetadataLine(for item: SMBRemoteItem) -> String {
+        let sizeText = ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file)
+        if let modified = item.modifiedAt {
+            return "\(sizeText) · \(modified.formatted(date: .abbreviated, time: .shortened))"
+        }
+        return sizeText
+    }
+
+    private func loadDirectory(showSpinner: Bool = true) async {
+        let start = ContinuousClock.now
+        if showSpinner && items.isEmpty {
+            isLoading = true
+        }
         errorMessage = nil
         do {
             items = try await Task.detached(priority: .userInitiated) {
                 try SMBClient.listDirectory(server: server, password: password, share: share, path: path)
             }.value
+            hasLoaded = true
             isLoading = false
         } catch {
             isLoading = false
             errorMessage = error.localizedDescription
+        }
+        if !showSpinner {
+            let elapsed = start.duration(to: .now)
+            let minDwell: Duration = .milliseconds(250)
+            if elapsed < minDwell {
+                try? await Task.sleep(for: minDwell - elapsed)
+            }
         }
     }
 

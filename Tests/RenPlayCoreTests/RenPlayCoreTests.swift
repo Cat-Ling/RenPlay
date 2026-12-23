@@ -176,6 +176,135 @@ struct EngineDetectorTests {
         #expect(DetectedVersion(storedDescription: "8.x")?.majorHint == 8)
         #expect(DetectedVersion(storedDescription: "7.8.7")?.version == SemVer(major: 7, minor: 8, patch: 7))
     }
+
+    @Test("Disambiguates dual-branch Ren'Py 8.0/8.1 renpy/__init__.py using script_version.txt, lib/, and SMB hints")
+    func detectDualBranchRenPyInit() throws {
+        let dualInit = """
+        if PY2:
+            version_tuple = (7, 5, 3, vc_version)
+        else:
+            version_tuple = (8, 0, 3, vc_version)
+        """
+        let oldVcVersion = "vc_version = 22090809\nofficial = True\nnightly = False\n"
+        let fm = FileManager.default
+
+        func makeBaseGame() throws -> URL {
+            let root = try makeTempDirectory()
+            let renpyDir = root.appendingPathComponent("renpy", isDirectory: true)
+            let gameDir = root.appendingPathComponent("game", isDirectory: true)
+            try fm.createDirectory(at: renpyDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: gameDir, withIntermediateDirectories: true)
+            try oldVcVersion.write(to: renpyDir.appendingPathComponent("vc_version.py"), atomically: true, encoding: .utf8)
+            try dualInit.write(to: renpyDir.appendingPathComponent("__init__.py"), atomically: true, encoding: .utf8)
+            return root
+        }
+
+        // Case 1: dual-branch __init__.py disambiguated by game/script_version.txt (Ren'Py 8.0.3 dual-branch)
+        let c1 = try makeBaseGame()
+        defer { try? fm.removeItem(at: c1) }
+        try "(8, 0, 3)\n".write(to: c1.appendingPathComponent("game/script_version.txt"), atomically: true, encoding: .utf8)
+        let d1 = RenPyVersionDetector.detectVersion(in: c1)
+        #expect(d1?.version == SemVer(major: 8, minor: 0, patch: 3))
+        #expect(d1?.source == .renpyInitPy)
+
+        // Case 2: lib/py3-* disambiguates dual-branch __init__.py to 8.0.3
+        let c2 = try makeBaseGame()
+        defer { try? fm.removeItem(at: c2) }
+        try fm.createDirectory(at: c2.appendingPathComponent("lib/py3-windows-x86_64", isDirectory: true), withIntermediateDirectories: true)
+        let d2 = RenPyVersionDetector.detectVersion(in: c2)
+        #expect(d2?.version == SemVer(major: 8, minor: 0, patch: 3))
+        #expect(d2?.source == .renpyInitPy)
+
+        // Case 3: SMB .renplay_engine_hint disambiguates dual-branch __init__.py to 8.0.3
+        let c3 = try makeBaseGame()
+        defer { try? fm.removeItem(at: c3) }
+        try "8\n".write(to: c3.appendingPathComponent(RenPyVersionDetector.remoteHintFileName), atomically: true, encoding: .utf8)
+        let d3 = RenPyVersionDetector.detectVersion(in: c3)
+        #expect(d3?.version == SemVer(major: 8, minor: 0, patch: 3))
+        #expect(d3?.source == .renpyInitPy)
+
+        // Case 4: Real Ren'Py 7.5.3 game with lib/py2-* stays 7.5.3
+        let c4 = try makeBaseGame()
+        defer { try? fm.removeItem(at: c4) }
+        try fm.createDirectory(at: c4.appendingPathComponent("lib/py2-windows-x86_64", isDirectory: true), withIntermediateDirectories: true)
+        let d4 = RenPyVersionDetector.detectVersion(in: c4)
+        #expect(d4?.version == SemVer(major: 7, minor: 5, patch: 3))
+        #expect(d4?.source == .renpyInitPy)
+
+        // Case 5: Mixed .rpyc directory containing both protocol 2 and protocol 3 resolves to major 8
+        func buildRPC2(proto: UInt8) throws -> Data {
+            let compressed = try ZlibCodec.deflate(Data([0x80, proto, 0x4E, 0x2E]), rawDeflate: false)
+            var out = Data("RENPY RPC2".utf8)
+            let start = UInt32(out.count + 24)
+            out.appendUInt32LE(1)
+            out.appendUInt32LE(start)
+            out.appendUInt32LE(UInt32(compressed.count))
+            out.appendUInt32LE(0)
+            out.appendUInt32LE(0)
+            out.appendUInt32LE(0)
+            out.append(compressed)
+            return out
+        }
+        let c5 = try makeTempDirectory()
+        defer { try? fm.removeItem(at: c5) }
+        let g5 = c5.appendingPathComponent("game", isDirectory: true)
+        try fm.createDirectory(at: g5, withIntermediateDirectories: true)
+        try buildRPC2(proto: 0x02).write(to: g5.appendingPathComponent("a_old.rpyc"))
+        try buildRPC2(proto: 0x03).write(to: g5.appendingPathComponent("b_new.rpyc"))
+        let d5 = RenPyVersionDetector.detectVersion(in: c5)
+        #expect(d5?.majorHint == 8)
+        #expect(d5?.source == .rpycHeader)
+
+        // Case 6: Stale game/script_version.txt = (7, 5, 1) with dual-branch __init__.py and lib/py3-*
+        let c6 = try makeBaseGame()
+        defer { try? fm.removeItem(at: c6) }
+        try "(7, 5, 1)\n".write(to: c6.appendingPathComponent("game/script_version.txt"), atomically: true, encoding: .utf8)
+        try fm.createDirectory(at: c6.appendingPathComponent("lib/py3-windows-x86_64", isDirectory: true), withIntermediateDirectories: true)
+        let d6 = RenPyVersionDetector.detectVersion(in: c6)
+        #expect(d6?.version == SemVer(major: 8, minor: 0, patch: 3))
+        #expect(d6?.source == .renpyInitPy)
+
+        // Case 7: Stale game/script_version.txt = (7, 5, 1) without __init__.py and lib/py3-* uses lib hint
+        let c7 = try makeTempDirectory()
+        defer { try? fm.removeItem(at: c7) }
+        try fm.createDirectory(at: c7.appendingPathComponent("game", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: c7.appendingPathComponent("lib/py3-windows-x86_64", isDirectory: true), withIntermediateDirectories: true)
+        try "(7, 5, 1)\n".write(to: c7.appendingPathComponent("game/script_version.txt"), atomically: true, encoding: .utf8)
+        let d7 = RenPyVersionDetector.detectVersion(in: c7)
+        #expect(d7?.majorHint == 8)
+        #expect(d7?.source == .runtimeLibDir)
+    }
+
+    @Test("SMBBrowserSortOption sorts by name, date, size, kind, and foldersOnTop")
+    func smbBrowserSorting() {
+        let tOld = Date(timeIntervalSince1970: 1_700_000_000)
+        let tMid = Date(timeIntervalSince1970: 1_700_010_000)
+        let tNew = Date(timeIntervalSince1970: 1_700_020_000)
+
+        let items = [
+            SMBRemoteItem(name: "Ep 10", relativePath: "Ep 10", isDirectory: true, size: 0, modifiedAt: tOld),
+            SMBRemoteItem(name: "Ep 2", relativePath: "Ep 2", isDirectory: true, size: 0, modifiedAt: nil),
+            SMBRemoteItem(name: "alpha.txt", relativePath: "alpha.txt", isDirectory: false, size: 500, modifiedAt: tMid),
+            SMBRemoteItem(name: "beta.zip", relativePath: "beta.zip", isDirectory: false, size: 2000, modifiedAt: tNew),
+            SMBRemoteItem(name: "gamma.png", relativePath: "gamma.png", isDirectory: false, size: 100, modifiedAt: nil),
+        ]
+
+        // Natural name sort with folders on top
+        let byName = SMBBrowserSortOption.sort(items, by: .name, ascending: true, foldersOnTop: true).map(\.name)
+        #expect(byName == ["Ep 2", "Ep 10", "alpha.txt", "beta.zip", "gamma.png"])
+
+        // Date descending with foldersOnTop false (nil dates always last)
+        let byDateDesc = SMBBrowserSortOption.sort(items, by: .date, ascending: false, foldersOnTop: false).map(\.name)
+        #expect(byDateDesc == ["beta.zip", "alpha.txt", "Ep 10", "Ep 2", "gamma.png"])
+
+        // Size descending with foldersOnTop false
+        let bySizeDesc = SMBBrowserSortOption.sort(items, by: .size, ascending: false, foldersOnTop: false).map(\.name)
+        #expect(bySizeDesc == ["beta.zip", "alpha.txt", "gamma.png", "Ep 2", "Ep 10"])
+
+        // Kind ascending: folders -> archives -> other files by extension
+        let byKindAsc = SMBBrowserSortOption.sort(items, by: .kind, ascending: true, foldersOnTop: false).map(\.name)
+        #expect(byKindAsc == ["Ep 2", "Ep 10", "beta.zip", "gamma.png", "alpha.txt"])
+    }
 }
 
 @Suite("RPAArchive Tests")

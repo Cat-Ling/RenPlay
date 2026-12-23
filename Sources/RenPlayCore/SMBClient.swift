@@ -97,6 +97,84 @@ public struct SMBRemoteItem: Identifiable, Sendable, Hashable {
     }
 }
 
+public enum SMBBrowserSortOption: String, CaseIterable, Sendable, Identifiable {
+    case name
+    case date
+    case size
+    case kind
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .name: return "Name"
+        case .date: return "Date"
+        case .size: return "Size"
+        case .kind: return "Kind"
+        }
+    }
+
+    public var defaultAscending: Bool {
+        switch self {
+        case .name, .kind: return true
+        case .date, .size: return false
+        }
+    }
+
+    public static func sort(
+        _ items: [SMBRemoteItem],
+        by option: SMBBrowserSortOption,
+        ascending: Bool,
+        foldersOnTop: Bool
+    ) -> [SMBRemoteItem] {
+        items.sorted { lhs, rhs in
+            if foldersOnTop && lhs.isDirectory != rhs.isDirectory {
+                return lhs.isDirectory
+            }
+            switch option {
+            case .name:
+                let cmp = lhs.name.localizedStandardCompare(rhs.name)
+                return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+            case .date:
+                switch (lhs.modifiedAt, rhs.modifiedAt) {
+                case (let l?, let r?) where l != r:
+                    return ascending ? l < r : l > r
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                default:
+                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                }
+            case .size:
+                if lhs.size != rhs.size {
+                    return ascending ? lhs.size < rhs.size : lhs.size > rhs.size
+                }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            case .kind:
+                let lGroup = kindGroup(for: lhs)
+                let rGroup = kindGroup(for: rhs)
+                if lGroup != rGroup {
+                    return ascending ? lGroup < rGroup : lGroup > rGroup
+                }
+                let lExt = lhs.isDirectory ? "" : URL(fileURLWithPath: lhs.name).pathExtension.lowercased()
+                let rExt = rhs.isDirectory ? "" : URL(fileURLWithPath: rhs.name).pathExtension.lowercased()
+                if lExt != rExt {
+                    return ascending ? lExt < rExt : lExt > rExt
+                }
+                let cmp = lhs.name.localizedStandardCompare(rhs.name)
+                return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+            }
+        }
+    }
+
+    private static func kindGroup(for item: SMBRemoteItem) -> Int {
+        if item.isDirectory { return 0 }
+        if ArchiveExtractor.isSupportedArchive(URL(fileURLWithPath: item.name)) { return 1 }
+        return 2
+    }
+}
+
 public struct SMBIndexEntry: Sendable, Equatable, Hashable {
     public enum Backing: Sendable, Equatable, Hashable {
         case loose(smbRelPath: String, size: UInt64)
@@ -454,7 +532,11 @@ public enum SMBClient {
         }
         if let renpyDirItem = rootItems.first(where: { $0.isDirectory && $0.name.lowercased() == "renpy" }) {
             let renpySub = (try? listDirectory(on: conn, path: renpyDirItem.relativePath)) ?? []
-            let versionFiles: [(name: String, maxBytes: Int)] = [("vc_version.py", 16384), ("__init__.py", 262_144)]
+            let versionFiles: [(name: String, maxBytes: Int)] = [
+                ("vc_version.py", 16384),
+                ("__init__.py", 262_144),
+                ("script_version.txt", 4096),
+            ]
             for file in versionFiles {
                 guard let item = renpySub.first(where: { !$0.isDirectory && $0.name.lowercased() == file.name }),
                       let data = try? readWholeFile(on: conn, relPath: item.relativePath, maxBytes: file.maxBytes) else {
