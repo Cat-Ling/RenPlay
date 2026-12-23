@@ -14,7 +14,30 @@ init 999 python hide:
     import types as _renplay_types
     import uuid as _renplay_uuid
 
-    _rt_mod_name = str("_renplay_bridge_runtime")
+    _RENPLAY_PY2 = (_renplay_sys.version_info[0] < 3)
+    _RENPLAY_BYTES_TYPE = type(b"")
+    _RENPLAY_TEXT_TYPE = type(u"")
+    _RENPLAY_STR_TYPES = (_RENPLAY_BYTES_TYPE, _RENPLAY_TEXT_TYPE)
+
+    def _renplay_native_str(val):
+        if not isinstance(val, _RENPLAY_STR_TYPES):
+            val = u"%s" % (val,)
+        if _RENPLAY_PY2:
+            if isinstance(val, _RENPLAY_BYTES_TYPE):
+                return val
+            return _RENPLAY_BYTES_TYPE(val.encode("utf-8"))
+        if isinstance(val, _RENPLAY_BYTES_TYPE):
+            return val.decode("utf-8", "replace")
+        return val
+
+    def _renplay_to_bytes(val):
+        if isinstance(val, _RENPLAY_BYTES_TYPE):
+            return val
+        if not isinstance(val, _RENPLAY_TEXT_TYPE):
+            val = u"%s" % (val,)
+        return _RENPLAY_BYTES_TYPE(val.encode("utf-8"))
+
+    _rt_mod_name = _renplay_native_str("_renplay_bridge_runtime")
     _rt_mod = _renplay_sys.modules.get(_rt_mod_name)
     if _rt_mod is None:
         _rt_mod = _renplay_types.ModuleType(_rt_mod_name)
@@ -54,15 +77,15 @@ init 999 python hide:
 
     _renplay_safe_mode = _renplay_os.environ.get("RENPY_SAFE_MODE") == "1"
     if _norm_autoload:
-        _renplay_os.environ[str("RENPY_AUTO_LOAD")] = str(_norm_autoload)
-        _renplay_os.environ[str("RENPY_SKIP_SPLASHSCREEN")] = str("1")
+        _renplay_os.environ[_renplay_native_str("RENPY_AUTO_LOAD")] = _renplay_native_str(_norm_autoload)
+        _renplay_os.environ[_renplay_native_str("RENPY_SKIP_SPLASHSCREEN")] = _renplay_native_str("1")
     else:
-        _renplay_os.environ.pop(str("RENPY_AUTO_LOAD"), None)
+        _renplay_os.environ.pop(_renplay_native_str("RENPY_AUTO_LOAD"), None)
 
     def _renplay_clear_autoload():
         _state["pending_autoload"] = ""
-        _renplay_os.environ.pop(str("RENPY_AUTO_LOAD"), None)
-        _renplay_os.environ.pop(str("RENPY_SKIP_SPLASHSCREEN"), None)
+        _renplay_os.environ.pop(_renplay_native_str("RENPY_AUTO_LOAD"), None)
+        _renplay_os.environ.pop(_renplay_native_str("RENPY_SKIP_SPLASHSCREEN"), None)
 
     try:
         if _renplay_clear_autoload not in config.after_load_callbacks:
@@ -147,7 +170,7 @@ init 999 python hide:
             try:
                 _loader = renpy.loader
                 if not getattr(_loader, "_renplay_compat_hooked", False):
-                    _str_types = (str, type(u""))
+                    _str_types = _RENPLAY_STR_TYPES
                     _orig_load = getattr(_loader, "load", None)
                     _orig_loadable = getattr(_loader, "loadable", None)
                     if _orig_load is not None:
@@ -253,12 +276,12 @@ init 999 python hide:
         _renplay_c_consume_key.argtypes = [_renplay_ctypes.c_char_p, _renplay_ctypes.c_size_t]
         _renplay_c_consume_key.restype = _renplay_ctypes.c_int
 
-        _renplay_c_report_stats = getattr(_renplay_self_lib, str("renplay_bridge_report_stats"), None)
+        _renplay_c_report_stats = getattr(_renplay_self_lib, _renplay_native_str("renplay_bridge_report_stats"), None)
         if _renplay_c_report_stats is not None:
             _renplay_c_report_stats.argtypes = [_renplay_ctypes.c_int, _renplay_ctypes.c_int]
             _renplay_c_report_stats.restype = None
 
-        _renplay_c_consume_mouse = getattr(_renplay_self_lib, str("renplay_bridge_consume_mouse_event"), None)
+        _renplay_c_consume_mouse = getattr(_renplay_self_lib, _renplay_native_str("renplay_bridge_consume_mouse_event"), None)
         if _renplay_c_consume_mouse is not None:
             _renplay_c_consume_mouse.argtypes = [
                 _renplay_ctypes.POINTER(_renplay_ctypes.c_float),
@@ -268,32 +291,32 @@ init 999 python hide:
             ]
             _renplay_c_consume_mouse.restype = _renplay_ctypes.c_int
 
-        _renplay_c_consume_rpc = getattr(_renplay_self_lib, str("renplay_bridge_consume_rpc"), None)
+        _renplay_c_consume_rpc = getattr(_renplay_self_lib, _renplay_native_str("renplay_bridge_consume_rpc"), None)
         if _renplay_c_consume_rpc is not None:
             _renplay_c_consume_rpc.argtypes = [_renplay_ctypes.c_char_p, _renplay_ctypes.c_size_t]
             _renplay_c_consume_rpc.restype = _renplay_ctypes.c_int
 
-        _renplay_c_post_rpc_reply = getattr(_renplay_self_lib, str("renplay_bridge_post_rpc_reply"), None)
+        _renplay_c_post_rpc_reply = getattr(_renplay_self_lib, _renplay_native_str("renplay_bridge_post_rpc_reply"), None)
         if _renplay_c_post_rpc_reply is not None:
             _renplay_c_post_rpc_reply.argtypes = [_renplay_ctypes.c_char_p]
             _renplay_c_post_rpc_reply.restype = None
 
-        _renplay_c_get_ss_mode = getattr(_renplay_self_lib, str("renplay_bridge_get_screenshot_mode"), None)
+        _renplay_c_get_ss_mode = getattr(_renplay_self_lib, _renplay_native_str("renplay_bridge_get_screenshot_mode"), None)
         if _renplay_c_get_ss_mode is not None:
             _renplay_c_get_ss_mode.argtypes = []
             _renplay_c_get_ss_mode.restype = _renplay_ctypes.c_int
 
-        _renplay_c_on_ss_saved = getattr(_renplay_self_lib, str("renplay_bridge_on_screenshot_saved"), None)
+        _renplay_c_on_ss_saved = getattr(_renplay_self_lib, _renplay_native_str("renplay_bridge_on_screenshot_saved"), None)
         if _renplay_c_on_ss_saved is not None:
             _renplay_c_on_ss_saved.argtypes = [_renplay_ctypes.c_char_p, _renplay_ctypes.c_int]
             _renplay_c_on_ss_saved.restype = None
 
-        _renplay_c_suppress_touch = getattr(_renplay_self_lib, str("renplay_bridge_should_suppress_touch_mouse"), None)
+        _renplay_c_suppress_touch = getattr(_renplay_self_lib, _renplay_native_str("renplay_bridge_should_suppress_touch_mouse"), None)
         if _renplay_c_suppress_touch is not None:
             _renplay_c_suppress_touch.argtypes = []
             _renplay_c_suppress_touch.restype = _renplay_ctypes.c_int
 
-        _renplay_c_notify_ready = getattr(_renplay_self_lib, str("renplay_bridge_notify_engine_ready"), None)
+        _renplay_c_notify_ready = getattr(_renplay_self_lib, _renplay_native_str("renplay_bridge_notify_engine_ready"), None)
         if _renplay_c_notify_ready is not None:
             _renplay_c_notify_ready.argtypes = []
             _renplay_c_notify_ready.restype = None
@@ -309,7 +332,7 @@ init 999 python hide:
                 mode = 0
         base_name = _renplay_os.path.basename(fn)
         if mode in (1, 2) and _renplay_c_on_ss_saved is not None:
-            raw_fn = fn.encode("utf-8") if not isinstance(fn, bytes) else fn
+            raw_fn = _renplay_to_bytes(fn)
             delete_after = 1 if mode == 1 else 0
             try:
                 _renplay_c_on_ss_saved(raw_fn, delete_after)
@@ -433,10 +456,11 @@ init 999 python hide:
     except Exception:
         pass
     for _mod_name in ("renpy.pygame", "pygame_sdl2", "pygame"):
-        _m = _renplay_sys.modules.get(_mod_name)
+        _mod_key = _renplay_native_str(_mod_name)
+        _m = _renplay_sys.modules.get(_mod_key)
         if _m is None:
             try:
-                _m = __import__(_mod_name, fromlist=["key", "event"])
+                _m = __import__(_mod_key, fromlist=[_renplay_native_str("key"), _renplay_native_str("event")])
             except Exception:
                 _m = None
         if _m is not None and _m not in _renplay_pg_mods:
@@ -589,7 +613,7 @@ init 999 python hide:
                             return False
                         for sle in layers.get("master", ()):
                             tag = getattr(sle, "tag", None)
-                            if isinstance(tag, (str, type(u""))) and tag.lower() in _white_bg_tags:
+                            if isinstance(tag, _RENPLAY_STR_TYPES) and tag.lower() in _white_bg_tags:
                                 return True
                             nm = getattr(sle, "name", None)
                             if nm and str(nm[0]).lower() in _white_bg_tags:
@@ -657,9 +681,7 @@ init 999 python hide:
         if _renplay_c_post_rpc_reply is None:
             return
         try:
-            raw = _renplay_json.dumps(obj)
-            if not isinstance(raw, bytes):
-                raw = raw.encode("utf-8")
+            raw = _renplay_to_bytes(_renplay_json.dumps(obj))
             _renplay_c_post_rpc_reply(raw)
         except Exception:
             pass
@@ -685,9 +707,9 @@ init 999 python hide:
         tmp_path = _renplay_os.path.join(save_dir, ".renplay_stats.tmp")
         dst_path = _renplay_os.path.join(save_dir, ".renplay_stats.json")
         try:
-            fp = open(tmp_path, "w")
+            fp = open(tmp_path, "wb")
             try:
-                fp.write(_renplay_json.dumps(payload))
+                fp.write(_renplay_to_bytes(_renplay_json.dumps(payload)))
             finally:
                 fp.close()
             _renplay_os.rename(tmp_path, dst_path)
@@ -706,7 +728,7 @@ init 999 python hide:
             return "int", str(val), True
         if isinstance(val, float):
             return "float", str(val), True
-        if isinstance(val, type(u"")) or isinstance(val, str):
+        if isinstance(val, _RENPLAY_STR_TYPES):
             s = str(val) if len(val) <= 120 else str(val[:120]) + "..."
             return "str", s, True
         try:
@@ -815,7 +837,7 @@ init 999 python hide:
                     namemap = getattr(getattr(renpy.game, "script", None), "namemap", None)
                     if isinstance(namemap, dict):
                         _max_labels = 5000
-                        _str_types = (str,) if str is not bytes else (str, unicode)
+                        _str_types = _RENPLAY_STR_TYPES
                         for k in list(namemap.keys()):
                             if not isinstance(k, _str_types):
                                 continue
@@ -1102,7 +1124,7 @@ init 999 python hide:
                     parsed = float(raw_val.strip())
                 else:
                     parsed = raw_val
-                setattr(target, name, parsed)
+                setattr(target, _renplay_native_str(name), parsed)
                 if freeze:
                     _state["frozen_vars"][(scope, name)] = parsed
                 renpy.exports.restart_interaction()
@@ -1122,7 +1144,7 @@ init 999 python hide:
                 frozen = False
             else:
                 target = _renplay_scope_object(scope)
-                frozen_vars[key] = getattr(target, name, None)
+                frozen_vars[key] = getattr(target, _renplay_native_str(name), None)
                 frozen = True
             _renplay_post_rpc_reply_obj({"op": "toggle_freeze", "scope": scope, "name": name, "frozen": frozen})
 
@@ -1146,8 +1168,8 @@ init 999 python hide:
         if _state["pending_autoload"] and bool(getattr(store, "main_menu", False)):
             _slot = _state["pending_autoload"]
             _state["pending_autoload"] = ""
-            _renplay_os.environ.pop("RENPY_AUTO_LOAD", None)
-            _renplay_os.environ.pop("RENPY_SKIP_SPLASHSCREEN", None)
+            _renplay_os.environ.pop(_renplay_native_str("RENPY_AUTO_LOAD"), None)
+            _renplay_os.environ.pop(_renplay_native_str("RENPY_SKIP_SPLASHSCREEN"), None)
             try:
                 renpy.loadsave.location.scan()
             except Exception:
@@ -1170,7 +1192,7 @@ init 999 python hide:
         if _state["frozen_vars"]:
             for (_fscope, _fname), _fval in list(_state["frozen_vars"].items()):
                 try:
-                    setattr(_renplay_scope_object(_fscope), _fname, _fval)
+                    setattr(_renplay_scope_object(_fscope), _renplay_native_str(_fname), _fval)
                 except Exception:
                     pass
 
