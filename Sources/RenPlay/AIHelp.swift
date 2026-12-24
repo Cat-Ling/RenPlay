@@ -58,7 +58,7 @@ enum AppVersionInfo {
            !custom.isEmpty {
             return custom
         }
-        return Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        return Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.1"
     }
 
     static var buildNumber: String? {
