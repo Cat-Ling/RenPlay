@@ -2393,4 +2393,33 @@ struct SMBStreamingTests {
         )
         #expect(RenPyVersionDetector.parseGameVersion(in: dir, fallbackName: "NoVersion-vol9-pc") == "Vol 9")
     }
+
+    @Test("SMBPooledReader trips offline circuit breaker on invalid config and resets cleanly")
+    func testSMBPooledReaderCircuitBreaker() {
+        let source = SMBGameSource(
+            serverID: UUID(),
+            host: "   ",
+            port: 445,
+            share: "",
+            remotePath: "",
+            username: "",
+            domain: "",
+            isGuest: true
+        )
+        let reader = SMBPooledReader(source: source, password: "", offlineCooldown: 60)
+        #expect(reader.currentOfflineMessage == nil)
+
+        let entry = SMBIndexEntry(logicalPath: "images/a.png", backing: .loose(smbRelPath: "game/images/a.png", size: 10))
+        #expect(throws: SMBError.self) {
+            _ = try reader.readManifestEntry(entry)
+        }
+        #expect(reader.currentOfflineMessage != nil)
+
+        reader.resetOfflineState()
+        #expect(reader.currentOfflineMessage == nil)
+
+        reader.tripOffline(reason: "Remote drive unmounted")
+        #expect(reader.currentOfflineMessage == "Remote drive unmounted")
+        reader.close()
+    }
 }

@@ -431,6 +431,7 @@ struct LibraryView: View {
 
     private var listLayoutView: some View {
         let items = filteredGames
+        let engineMap = resolvedEngineMap(for: items)
         return LazyVStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, game in
                 NavigationLink(value: game) {
@@ -438,7 +439,7 @@ struct LibraryView: View {
                         game: game,
                         category: appState.category(for: game),
                         coverURLs: coverURLs(for: game),
-                        resolvedEngine: appState.resolvedEngine(for: game)?.version
+                        resolvedEngine: engineMap[game.id]
                     )
                 }
                 .buttonStyle(.plain)
@@ -455,23 +456,36 @@ struct LibraryView: View {
     }
 
     private var gridLayoutView: some View {
-        LazyVGrid(
+        let items = filteredGames
+        let engineMap = resolvedEngineMap(for: items)
+        return LazyVGrid(
             columns: [GridItem(.adaptive(minimum: 145, maximum: 200), spacing: 12)],
             spacing: 16
         ) {
-            ForEach(filteredGames) { game in
+            ForEach(items) { game in
                 NavigationLink(value: game) {
                     GameCardView(
                         game: game,
                         category: appState.category(for: game),
                         coverURLs: coverURLs(for: game),
-                        resolvedEngine: appState.resolvedEngine(for: game)?.version
+                        resolvedEngine: engineMap[game.id]
                     )
                 }
                 .buttonStyle(.plain)
                 .contextMenu { cardContextMenu(for: game) }
             }
         }
+    }
+
+    private func resolvedEngineMap(for games: [GameEntry]) -> [UUID: String] {
+        var map: [UUID: String] = [:]
+        map.reserveCapacity(games.count)
+        for game in games {
+            if let version = appState.resolvedEngine(for: game)?.version {
+                map[game.id] = version
+            }
+        }
+        return map
     }
 
     @ViewBuilder
@@ -594,7 +608,9 @@ private struct GameListRowView: View {
                         title: game.displayName,
                         accentHexColor: category?.hexColor,
                         candidateURLs: coverURLs,
-                        fitPadding: 4
+                        fitPadding: 4,
+                        gameID: game.id,
+                        maxPixelSize: 140
                     )
                 }
                 .clipped()
@@ -664,7 +680,9 @@ private struct GameCardView: View {
                         title: game.displayName,
                         accentHexColor: category?.hexColor,
                         candidateURLs: coverURLs,
-                        fitPadding: 8
+                        fitPadding: 8,
+                        gameID: game.id,
+                        maxPixelSize: 380
                     )
                 }
                 .clipped()

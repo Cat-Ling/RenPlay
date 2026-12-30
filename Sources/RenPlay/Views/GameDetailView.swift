@@ -134,58 +134,31 @@ struct GameDetailView: View {
         let heroURLs = [game.customHeroPath, game.customCoverPath, game.coverRelativePath]
             .compactMap { $0 }
             .map { dir.appendingPathComponent($0) }
-        let resolvedHero = ArtworkLoader.shared.loadArtwork(candidates: heroURLs)
-        let accent = Color(hexColor: appState.category(for: game)?.hexColor)
 
         ZStack(alignment: .bottom) {
-            Group {
-                if let resolvedHero {
-                    Color.clear
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 230)
-                        .overlay {
-                            switch resolvedHero.style {
-                            case .fill:
-                                Image(uiImage: resolvedHero.image)
-                                    .resizable()
-                                    .scaledToFill()
-                            case .fitWithBackdrop:
-                                LinearGradient(
-                                    colors: [accent.opacity(0.32), accent.opacity(0.12)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                                .overlay {
-                                    Image(uiImage: resolvedHero.image)
-                                        .resizable()
-                                        .scaledToFit()
-                                        .padding(24)
-                                }
-                            }
-                        }
-                        .clipped()
-                        .overlay {
-                            LinearGradient(
-                                colors: [.clear, Color(.systemBackground).opacity(0.65), Color(.systemBackground)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        }
-                } else {
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: 230)
+                .overlay {
+                    GameArtworkView(
+                        title: game.displayName,
+                        accentHexColor: appState.category(for: game)?.hexColor,
+                        candidateURLs: heroURLs,
+                        fitPadding: 24,
+                        gameID: game.id,
+                        maxPixelSize: 960
+                    )
+                }
+                .clipped()
+                .overlay {
                     LinearGradient(
-                        colors: [accent.opacity(0.32), Color(.systemBackground)],
+                        colors: [.clear, Color(.systemBackground).opacity(0.65), Color(.systemBackground)],
                         startPoint: .top,
                         endPoint: .bottom
                     )
-                    .frame(height: 170)
-                    .overlay {
-                        GameArtworkFallbackView(title: game.displayName, accentHexColor: appState.category(for: game)?.hexColor)
-                            .opacity(0.45)
-                    }
                 }
-            }
 
-            if game.settings.showTitleWithArtwork || resolvedHero == nil {
+            if game.settings.showTitleWithArtwork || heroURLs.isEmpty {
                 VStack(spacing: 4) {
                     Text(game.displayName)
                         .font(.title2.bold())
@@ -286,6 +259,7 @@ struct GameDetailView: View {
             NavigationLink {
                 AssetGalleryView(
                     gameDir: appState.libraryStore.gameDirectory(for: game),
+                    gameID: game.id,
                     screenshotsDir: appState.libraryStore.screenshotDirectory(for: game, documentsDir: appState.documentsDir),
                     remoteSource: game.remoteSource,
                     remotePassword: game.remoteSource.map { appState.libraryStore.smbPassword(for: $0) } ?? ""

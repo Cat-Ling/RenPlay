@@ -64,6 +64,8 @@ csmb_conn_t *csmb_connect(
 
 void csmb_disconnect(csmb_conn_t *conn);
 
+int csmb_conn_is_broken(const csmb_conn_t *conn);
+
 int csmb_conn_list_dir(
     csmb_conn_t *conn,
     const char *rel_path,

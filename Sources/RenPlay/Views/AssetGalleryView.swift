@@ -9,6 +9,7 @@ import UIKit
 
 struct AssetGalleryView: View {
     let gameDir: URL
+    var gameID: UUID? = nil
     var screenshotsDir: URL? = nil
     var remoteSource: SMBGameSource? = nil
     var remotePassword: String = ""
@@ -35,7 +36,10 @@ struct AssetGalleryView: View {
         let initialID: String
     }
 
-    @State private var discoveredDimensions: [String: (width: Int, height: Int)] = [:]
+    @State private var pendingDimensions = PendingDimensionStore()
+    @State private var smbReader: SMBPooledReader?
+    @State private var smbOfflineMessage: String?
+    @State private var thumbReloadToken = 0
     @State private var lightboxSession: LightboxSession?
     @State private var videoSession: VideoPlayerSession?
     @State private var isRefreshingIndex = false
@@ -43,6 +47,8 @@ struct AssetGalleryView: View {
     @State private var playingAudioID: String?
     @State private var isAudioPlaying = false
     @State private var audioPlayer: AVAudioPlayer?
+    @State private var vlcAudioPlayer: RenPlayVLCPlayer?
+    @State private var audioTempFile: URL?
     @State private var audioCurrentTime: TimeInterval = 0
     @State private var audioDuration: TimeInterval = 0
     @State private var isScrubbingAudio = false
@@ -53,17 +59,7 @@ struct AssetGalleryView: View {
     }
 
     private func effectiveClass(for item: AssetItem) -> GalleryAssetClass {
-        if item.assetClass == .uiElement {
-            return .uiElement
-        }
-        if let dims = discoveredDimensions[item.id] {
-            return GalleryAssetClassifier.classify(
-                relativePath: item.relativePath,
-                pixelWidth: dims.width,
-                pixelHeight: dims.height
-            )
-        }
-        return item.assetClass
+        item.assetClass
     }
 
     private var hiddenUICount: Int {
@@ -130,6 +126,30 @@ struct AssetGalleryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let offlineMsg = smbOfflineMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "externaldrive.badge.xmark")
+                        .foregroundStyle(.orange)
+                    Text(offlineMsg)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Retry") {
+                        smbReader?.resetOfflineState()
+                        smbOfflineMessage = nil
+                        thumbReloadToken += 1
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.14))
+                .overlay(alignment: .bottom) { Divider() }
+            }
+
             if !isLoading && folderCounts.count > 1 {
                 folderChipBar
             }
@@ -222,45 +242,50 @@ struct AssetGalleryView: View {
             }
         }
         .fullScreenCover(item: $lightboxSession) { session in
-            FullscreenGalleryViewer(items: session.items, initialID: session.initialID)
+            FullscreenGalleryViewer(items: session.items, initialID: session.initialID, gameID: gameID, smbReader: smbReader)
                 .presentationBackground(.clear)
         }
         .fullScreenCover(item: $videoSession) { session in
-            FullscreenVideoPlayerView(items: session.items, initialID: session.initialID)
+            FullscreenVideoPlayerView(items: session.items, initialID: session.initialID, smbReader: smbReader)
         }
         .task {
+            if let remoteSource, smbReader == nil {
+                smbReader = SMBPooledReader(source: remoteSource, password: remotePassword)
+            }
             await scanAssets(forceRefresh: false)
         }
         .task(id: playingAudioID) {
             guard playingAudioID != nil else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
-                guard let player = audioPlayer else { break }
-                if !isScrubbingAudio {
-                    audioCurrentTime = player.currentTime
-                }
-                audioDuration = player.duration
-                if !player.isPlaying && isAudioPlaying && player.currentTime >= max(0, player.duration - 0.15) {
-                    isAudioPlaying = false
+                if let player = audioPlayer {
+                    if !isScrubbingAudio {
+                        audioCurrentTime = player.currentTime
+                    }
+                    audioDuration = player.duration
+                    if !player.isPlaying && isAudioPlaying && player.currentTime >= max(0, player.duration - 0.15) {
+                        isAudioPlaying = false
+                    }
+                } else if let vlc = vlcAudioPlayer {
+                    if !isScrubbingAudio {
+                        audioCurrentTime = vlc.currentTimeSeconds
+                    }
+                    if vlc.durationSeconds > 0 {
+                        audioDuration = vlc.durationSeconds
+                    }
+                } else {
+                    break
                 }
             }
         }
         .onDisappear {
             stopAudio()
-            let pendingDims = discoveredDimensions
+            smbReader?.close()
+            let byPath = pendingDimensions.drainByPath(for: assets)
             let targetDir = gameDir
-            if !pendingDims.isEmpty {
-                let byPath = Dictionary(
-                    assets.compactMap { item -> (String, (width: Int, height: Int))? in
-                        guard let dims = pendingDims[item.id] else { return nil }
-                        return (item.relativePath.lowercased(), dims)
-                    },
-                    uniquingKeysWith: { _, latest in latest }
-                )
-                if !byPath.isEmpty {
-                    Task.detached(priority: .utility) {
-                        GalleryIndexCache.updateDimensions(byPath, for: targetDir)
-                    }
+            if !byPath.isEmpty {
+                Task.detached(priority: .utility) {
+                    GalleryIndexCache.updateDimensions(byPath, for: targetDir)
                 }
             }
         }
@@ -354,9 +379,15 @@ struct AssetGalleryView: View {
                             item: item,
                             aspectFit: aspectFitGrid,
                             showFilename: showFilenames,
+                            gameID: gameID,
+                            smbReader: smbReader,
+                            reloadToken: thumbReloadToken,
                             onDimensionsDecoded: { width, height in
-                                if discoveredDimensions[item.id] == nil {
-                                    discoveredDimensions[item.id] = (width, height)
+                                pendingDimensions.record(id: item.id, width: width, height: height)
+                            },
+                            onSMBError: { msg in
+                                if smbOfflineMessage == nil {
+                                    smbOfflineMessage = msg
                                 }
                             }
                         )
@@ -493,14 +524,18 @@ struct AssetGalleryView: View {
             if audioDuration > 0 {
                 Slider(
                     value: Binding(
-                        get: { audioCurrentTime },
+                        get: { min(audioCurrentTime, audioDuration) },
                         set: { audioCurrentTime = $0 }
                     ),
                     in: 0...max(audioDuration, 0.1)
                 ) { editing in
                     isScrubbingAudio = editing
                     if !editing {
-                        audioPlayer?.currentTime = audioCurrentTime
+                        if let player = audioPlayer {
+                            player.currentTime = audioCurrentTime
+                        } else if let vlc = vlcAudioPlayer {
+                            vlc.seek(toSeconds: audioCurrentTime)
+                        }
                     }
                 }
             }
@@ -530,34 +565,119 @@ struct AssetGalleryView: View {
 
     private func playTrack(_ item: AssetItem) {
         audioErrorMessage = nil
-        guard let data = item.loadData() else {
-            audioErrorMessage = "Could not load '\(item.displayName)'. Check that the file or SMB share is accessible."
+        stopAudio()
+        let reader = smbReader
+
+        if item.isNativelyPlayableAudio {
+            Task {
+                let data = await Task.detached(priority: .userInitiated) {
+                    item.loadData(smbReader: reader)
+                }.value
+                guard let data else {
+                    audioErrorMessage = reader?.currentOfflineMessage
+                        ?? "Could not load '\(item.displayName)'. Check that the file or SMB share is accessible."
+                    return
+                }
+                do {
+                    let player = try AVAudioPlayer(data: data)
+                    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    audioPlayer = player
+                    audioDuration = player.duration
+                    audioCurrentTime = 0
+                    player.play()
+                    playingAudioID = item.id
+                    isAudioPlaying = true
+                } catch {
+                    if RenPlayVLCPlayer.isAvailable() {
+                        await playTrackWithVLC(item)
+                    } else {
+                        audioErrorMessage = "Cannot play '\(item.displayName)': \(error.localizedDescription)"
+                    }
+                }
+            }
             return
         }
+
+        if RenPlayVLCPlayer.isAvailable() {
+            Task {
+                await playTrackWithVLC(item)
+            }
+        } else {
+            audioErrorMessage = "Cannot play .\(item.fileExtensionLower) audio because MobileVLCKit is not bundled."
+        }
+    }
+
+    private func playTrackWithVLC(_ item: AssetItem) async {
+        let reader = smbReader
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("renplay-gallery-audio", isDirectory: true)
         do {
-            let player = try AVAudioPlayer(data: data)
+            let result = try await Task.detached(priority: .userInitiated) {
+                try item.materializeToLocalURL(tempDir: tempDir, smbReader: reader)
+            }.value
+            if result.isTemporary {
+                audioTempFile = result.url
+            }
+            guard let vlc = RenPlayVLCPlayer(drawable: nil) else {
+                audioErrorMessage = "MobileVLCKit runtime is unavailable."
+                return
+            }
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
             try? AVAudioSession.sharedInstance().setActive(true)
-            audioPlayer?.stop()
-            audioPlayer = player
-            audioDuration = player.duration
+            vlc.onStateChanged = { state, errMsg in
+                switch state {
+                case .playing:
+                    isAudioPlaying = true
+                    if vlc.durationSeconds > 0 { audioDuration = vlc.durationSeconds }
+                case .paused:
+                    isAudioPlaying = false
+                case .ended:
+                    isAudioPlaying = false
+                case .error:
+                    isAudioPlaying = false
+                    audioErrorMessage = errMsg ?? "Cannot play '\(item.displayName)'."
+                default:
+                    break
+                }
+            }
+            vlc.onTimeChanged = { cur, dur in
+                if !isScrubbingAudio {
+                    audioCurrentTime = cur
+                }
+                if dur > 0 {
+                    audioDuration = dur
+                }
+            }
+            vlcAudioPlayer = vlc
             audioCurrentTime = 0
-            player.play()
+            audioDuration = 0
             playingAudioID = item.id
             isAudioPlaying = true
+            vlc.loadFileURL(result.url)
+            vlc.play()
         } catch {
-            audioErrorMessage = "Cannot play '\(item.displayName)': \(error.localizedDescription)"
+            audioErrorMessage = reader?.currentOfflineMessage
+                ?? "Could not load '\(item.displayName)': \(error.localizedDescription)"
         }
     }
 
     private func togglePlayPauseCurrent() {
-        guard let player = audioPlayer else { return }
-        if player.isPlaying {
-            player.pause()
-            isAudioPlaying = false
-        } else {
-            player.play()
-            isAudioPlaying = true
+        if let player = audioPlayer {
+            if player.isPlaying {
+                player.pause()
+                isAudioPlaying = false
+            } else {
+                player.play()
+                isAudioPlaying = true
+            }
+        } else if let vlc = vlcAudioPlayer {
+            if vlc.isPlaying {
+                vlc.pause()
+                isAudioPlaying = false
+            } else {
+                vlc.play()
+                isAudioPlaying = true
+            }
         }
     }
 
@@ -574,6 +694,12 @@ struct AssetGalleryView: View {
     private func stopAudio() {
         audioPlayer?.stop()
         audioPlayer = nil
+        vlcAudioPlayer?.stop()
+        vlcAudioPlayer = nil
+        if let audioTempFile {
+            try? FileManager.default.removeItem(at: audioTempFile)
+            self.audioTempFile = nil
+        }
         playingAudioID = nil
         isAudioPlaying = false
         audioCurrentTime = 0
@@ -627,8 +753,8 @@ struct AssetGalleryView: View {
             let maxAssets = 100_000
             let maxProbedLooseImages = 800
             let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp"]
-            let videoExts: Set<String> = ["mp4", "m4v", "mov", "webm", "ogv", "mkv", "avi"]
-            let audioExts: Set<String> = ["mp3", "ogg", "wav", "m4a", "aac"]
+            let videoExts: Set<String> = ["mp4", "m4v", "mov", "webm", "ogv", "mkv", "avi", "flv", "wmv", "ts", "mpg", "mpeg"]
+            let audioExts: Set<String> = ["mp3", "ogg", "opus", "flac", "wav", "m4a", "aac"]
             var collected: [AssetItem] = []
             var records: [GalleryIndexRecord] = []
             let fm = FileManager.default

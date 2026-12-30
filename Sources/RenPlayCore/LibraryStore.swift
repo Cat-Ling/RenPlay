@@ -1099,7 +1099,11 @@ public final class LibraryStore: @unchecked Sendable {
         return updated
     }
 
-    public func computeStorageBreakdown(engineCacheBytes: Int64, documentsDir: URL? = nil) -> StorageBreakdown {
+    public func computeStorageBreakdown(
+        engineCacheBytes: Int64,
+        thumbnailCacheBytes: Int64 = 0,
+        documentsDir: URL? = nil
+    ) -> StorageBreakdown {
         let games = loadGames()
         var usages: [StorageBreakdown.GameUsage] = []
         var gamesTotal: Int64 = 0
@@ -1123,7 +1127,8 @@ public final class LibraryStore: @unchecked Sendable {
             backupsBytes: directoryFileBytes(backupsDir),
             exportsBytes: directoryFileBytes(exportsDir),
             engineCacheBytes: engineCacheBytes,
-            screenshotsBytes: directoryFileBytes(screenshotsRoot)
+            screenshotsBytes: directoryFileBytes(screenshotsRoot),
+            thumbnailCacheBytes: thumbnailCacheBytes
         )
     }
 

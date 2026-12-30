@@ -889,7 +889,7 @@ public enum SMBClient {
             items = try listDirectory(on: conn, path: base)
         } catch {
             let msg = error.localizedDescription.lowercased()
-            if msg.contains("not found") || msg.contains("no such file") || msg.contains("path") {
+            if msg.contains("not found") || msg.contains("no such file") || msg.contains("unmounted") || msg.contains("device") || msg.contains("path") {
                 throw SMBError.remotePathMissing(host: host, share: share, path: base)
             }
             throw error
@@ -902,6 +902,9 @@ public enum SMBClient {
         let manifest = SMBIndexManifest.parse(manifestText)
         let samples = sampleBackingPaths(from: manifest, limit: 3)
         for rel in samples {
+            if csmb_conn_is_broken(conn) != 0 {
+                throw SMBError.connectionFailed("Connection to SMB server was lost.")
+            }
             let fullRel = base.isEmpty ? rel : "\(base)/\(rel)"
             var fileSize: UInt64 = 0
             var isDir: Int32 = 0
@@ -909,7 +912,13 @@ public enum SMBClient {
             let rc = fullRel.withCString { cPath in
                 csmb_conn_stat(conn, cPath, &fileSize, &isDir, &errBuf, errBuf.count)
             }
-            if rc < 0 || isDir != 0 || (rel.lowercased().hasSuffix(".rpa") && fileSize == 0) {
+            if rc < 0 {
+                if csmb_conn_is_broken(conn) != 0 {
+                    throw SMBError.connectionFailed(decodeError(errBuf, fallback: "Connection to SMB server was lost."))
+                }
+                throw SMBError.remoteAssetsOutOfSync(missingPath: rel)
+            }
+            if isDir != 0 || (rel.lowercased().hasSuffix(".rpa") && fileSize == 0) {
                 throw SMBError.remoteAssetsOutOfSync(missingPath: rel)
             }
         }
@@ -1123,6 +1132,7 @@ public enum SMBClient {
 
         var rpaSizeCache: [String: UInt64] = [:]
         func readEntry(_ entry: SMBIndexEntry) -> Data? {
+            guard csmb_conn_is_broken(conn) == 0 else { return nil }
             guard entry.totalSize <= UInt64(Self.maxCoverBytes) else { return nil }
             switch entry.backing {
             case .loose(let smbRelPath, let size):
@@ -1176,6 +1186,7 @@ public enum SMBClient {
 
         // Priority 1: Standard Ren'Py cover/splash filenames (game-relative and root-level presplash.*).
         for group in ArtworkInspector.primaryCoverCandidateGroups {
+            if csmb_conn_is_broken(conn) != 0 { return .offline }
             if group.isGameRootRelative {
                 for rel in group.paths {
                     if let data = try? readWholeFile(on: conn, relPath: fullSMBPath(rel), maxBytes: Self.maxCoverBytes),
@@ -1196,6 +1207,7 @@ public enum SMBClient {
         }
 
         // Priority 2: Top 12 keyword-matched artwork candidates.
+        if csmb_conn_is_broken(conn) != 0 { return .offline }
         let scored = manifest.entries.compactMap { entry -> (entry: SMBIndexEntry, score: Int)? in
             guard let score = ArtworkInspector.coverFallbackScore(for: entry.logicalPath) else { return nil }
             return (entry, score)
@@ -1223,6 +1235,7 @@ public enum SMBClient {
         // Priority 4: General non-UI images/ fallback (up to 12 checks).
         var checked = 0
         for entry in manifest.entries where checked < 12 {
+            if csmb_conn_is_broken(conn) != 0 { return .offline }
             let lower = entry.logicalPath.lowercased()
             guard lower.hasPrefix("images/") else { continue }
             let ext = URL(fileURLWithPath: lower).pathExtension
@@ -1238,7 +1251,7 @@ public enum SMBClient {
         return .notFound
     }
 
-    private static func openConnection(
+    fileprivate static func openConnection(
         server: SMBServerProfile,
         password: String,
         share: String
@@ -1296,7 +1309,7 @@ public enum SMBClient {
         }
     }
 
-    private static func readWholeFile(on conn: OpaquePointer, relPath: String, maxBytes: Int) throws -> Data {
+    fileprivate static func readWholeFile(on conn: OpaquePointer, relPath: String, maxBytes: Int) throws -> Data {
         var outPtr: UnsafeMutablePointer<UInt8>?
         var outLen = 0
         var errBuf = [CChar](repeating: 0, count: 512)
@@ -1313,7 +1326,7 @@ public enum SMBClient {
         return Data(bytes: outPtr, count: outLen)
     }
 
-    private static func preadSlice(
+    fileprivate static func preadSlice(
         on conn: OpaquePointer,
         relPath: String,
         offset: UInt64,
@@ -1383,9 +1396,250 @@ public enum SMBClient {
         }
     }
 
-    private static func decodeError(_ buf: [CChar], fallback: String) -> String {
+    fileprivate static func decodeError(_ buf: [CChar], fallback: String) -> String {
         let bytes = buf.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
         let s = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return s.isEmpty ? fallback : s
+    }
+}
+
+/// Reusable, thread-safe single-connection SMB reader with an offline circuit breaker.
+/// Prevents gallery thumbnail storms from opening dozens of parallel TCP connections
+/// or hanging repeatedly when the server is down or a shared drive is unmounted.
+public final class SMBPooledReader: @unchecked Sendable {
+    public let source: SMBGameSource
+    private let password: String
+    private let offlineCooldown: TimeInterval
+    private let lock = NSLock()
+    private var conn: OpaquePointer?
+    private var offlineUntil: Date?
+    private var lastOfflineReason: String?
+
+    public init(
+        source: SMBGameSource,
+        password: String,
+        offlineCooldown: TimeInterval = 15
+    ) {
+        self.source = source
+        self.password = password
+        self.offlineCooldown = offlineCooldown
+    }
+
+    deinit {
+        close()
+    }
+
+    public var currentOfflineMessage: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let until = offlineUntil, until > Date() else {
+            return nil
+        }
+        return lastOfflineReason ?? "SMB share is currently unavailable."
+    }
+
+    public func resetOfflineState() {
+        lock.lock()
+        defer { lock.unlock() }
+        offlineUntil = nil
+        lastOfflineReason = nil
+    }
+
+    public func close() {
+        lock.lock()
+        let active = conn
+        conn = nil
+        lock.unlock()
+        if let active {
+            csmb_disconnect(active)
+        }
+    }
+
+    public func tripOffline(reason: String) {
+        lock.lock()
+        let active = conn
+        conn = nil
+        offlineUntil = Date().addingTimeInterval(offlineCooldown)
+        lastOfflineReason = reason
+        lock.unlock()
+        if let active {
+            csmb_disconnect(active)
+        }
+    }
+
+    public func readManifestEntry(_ entry: SMBIndexEntry) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let activeConn = try acquireConnectionLocked()
+        let base = SMBClient.normalizeRelativePath(source.remotePath)
+        func fullSMBPath(_ gameRel: String) -> String {
+            let clean = SMBClient.normalizeRelativePath(gameRel)
+            return base.isEmpty ? clean : "\(base)/\(clean)"
+        }
+
+        do {
+            switch entry.backing {
+            case .loose(let smbRelPath, let size):
+                return try SMBClient.readWholeFile(
+                    on: activeConn,
+                    relPath: fullSMBPath(smbRelPath),
+                    maxBytes: Int(min(size, 64 * 1024 * 1024))
+                )
+            case .rpa(let rpaRelPath, let segments):
+                let fullRPA = fullSMBPath(rpaRelPath)
+                var fileSize: UInt64 = 0
+                var isDir: Int32 = 0
+                var errBuf = [CChar](repeating: 0, count: 512)
+                let rc = fullRPA.withCString { cPath in
+                    csmb_conn_stat(activeConn, cPath, &fileSize, &isDir, &errBuf, errBuf.count)
+                }
+                if rc < 0 {
+                    throw SMBError.operationFailed(SMBClient.decodeError(errBuf, fallback: "Failed to stat remote RPA archive."))
+                }
+                return try RPAArchive.assembleEntry(segments: segments, fileSize: fileSize) { off, count in
+                    try SMBClient.preadSlice(on: activeConn, relPath: fullRPA, offset: off, count: count)
+                }
+            }
+        } catch {
+            handleErrorLocked(error, conn: activeConn)
+            throw error
+        }
+    }
+
+    public func downloadManifestEntry(
+        _ entry: SMBIndexEntry,
+        to destinationURL: URL,
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let activeConn = try acquireConnectionLocked()
+        let base = SMBClient.normalizeRelativePath(source.remotePath)
+        func fullSMBPath(_ gameRel: String) -> String {
+            let clean = SMBClient.normalizeRelativePath(gameRel)
+            return base.isEmpty ? clean : "\(base)/\(clean)"
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        _ = fm.createFile(atPath: destinationURL.path, contents: nil)
+        let outHandle = try FileHandle(forWritingTo: destinationURL)
+        defer { try? outHandle.close() }
+
+        let chunkSize: UInt64 = 512 * 1024
+        let displayName = URL(fileURLWithPath: entry.logicalPath).lastPathComponent
+
+        do {
+            switch entry.backing {
+            case .loose(let smbRelPath, let expectedSize):
+                let remoteRel = fullSMBPath(smbRelPath)
+                let total = max(1, expectedSize)
+                var offset: UInt64 = 0
+                while offset < expectedSize {
+                    let want = Int(min(chunkSize, expectedSize - offset))
+                    let chunk = try SMBClient.preadSlice(on: activeConn, relPath: remoteRel, offset: offset, count: want)
+                    guard !chunk.isEmpty else {
+                        throw SMBError.operationFailed("Unexpected EOF while streaming \(displayName).")
+                    }
+                    try outHandle.write(contentsOf: chunk)
+                    offset += UInt64(chunk.count)
+                    progress?(Double(offset) / Double(total), "Streaming \(displayName)...")
+                }
+            case .rpa(let rpaRelPath, let segments):
+                let fullRPA = fullSMBPath(rpaRelPath)
+                let totalBytes = max(1, entry.totalSize)
+                var written: UInt64 = 0
+                for seg in segments {
+                    if !seg.prefix.isEmpty {
+                        try outHandle.write(contentsOf: seg.prefix)
+                        written += UInt64(seg.prefix.count)
+                    }
+                    guard UInt64(seg.prefix.count) <= seg.length else {
+                        throw RPAError.corruptIndex
+                    }
+                    let bodyLen = seg.length - UInt64(seg.prefix.count)
+                    var relOffset: UInt64 = 0
+                    while relOffset < bodyLen {
+                        let want = Int(min(chunkSize, bodyLen - relOffset))
+                        let chunk = try SMBClient.preadSlice(on: activeConn, relPath: fullRPA, offset: seg.offset + relOffset, count: want)
+                        guard !chunk.isEmpty else {
+                            throw SMBError.operationFailed("Unexpected EOF while streaming \(displayName).")
+                        }
+                        try outHandle.write(contentsOf: chunk)
+                        relOffset += UInt64(chunk.count)
+                        written += UInt64(chunk.count)
+                        progress?(min(1.0, Double(written) / Double(totalBytes)), "Streaming \(displayName)...")
+                    }
+                }
+            }
+            progress?(1.0, "Ready")
+        } catch {
+            handleErrorLocked(error, conn: activeConn)
+            throw error
+        }
+    }
+
+    private func acquireConnectionLocked() throws -> OpaquePointer {
+        if let until = offlineUntil, until > Date() {
+            throw SMBError.connectionFailed(lastOfflineReason ?? "SMB share is currently unavailable.")
+        }
+        offlineUntil = nil
+        lastOfflineReason = nil
+
+        if let existing = conn, csmb_conn_is_broken(existing) == 0 {
+            return existing
+        }
+        if let stale = conn {
+            conn = nil
+            csmb_disconnect(stale)
+        }
+
+        let host = source.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let share = source.share.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, !share.isEmpty else {
+            let reason = "SMB host or share name is empty."
+            offlineUntil = Date().addingTimeInterval(offlineCooldown)
+            lastOfflineReason = reason
+            throw SMBError.invalidConfiguration(reason)
+        }
+
+        let server = SMBServerProfile(
+            id: source.serverID,
+            displayName: host,
+            host: host,
+            port: source.port,
+            username: source.username,
+            domain: source.domain,
+            isGuest: source.isGuest
+        )
+        do {
+            let opened = try SMBClient.openConnection(server: server, password: password, share: share)
+            conn = opened
+            return opened
+        } catch {
+            offlineUntil = Date().addingTimeInterval(offlineCooldown)
+            lastOfflineReason = error.localizedDescription
+            throw error
+        }
+    }
+
+    private func handleErrorLocked(_ error: Error, conn activeConn: OpaquePointer) {
+        let broken = csmb_conn_is_broken(activeConn) != 0
+        let msg = error.localizedDescription.lowercased()
+        let shareGone = msg.contains("share") && (msg.contains("disconnect") || msg.contains("not found"))
+        let driveGone = msg.contains("unmounted") || msg.contains("device") || msg.contains("timed out")
+            || msg.contains("unreachable") || msg.contains("lost") || msg.contains("reset")
+            || msg.contains("refused")
+
+        if broken || shareGone || driveGone {
+            if conn == activeConn {
+                conn = nil
+            }
+            csmb_disconnect(activeConn)
+            offlineUntil = Date().addingTimeInterval(offlineCooldown)
+            lastOfflineReason = error.localizedDescription
+        }
     }
 }

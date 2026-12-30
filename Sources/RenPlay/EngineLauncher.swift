@@ -553,7 +553,12 @@ public final class EngineLauncher {
         let coverCandidates = [game.customCoverPath, game.coverRelativePath, game.customHeroPath]
             .compactMap { $0 }
             .map { gameDir.appendingPathComponent($0) }
-        let artwork = ArtworkLoader.shared.loadArtwork(candidates: coverCandidates)?.image
+        let artwork: UIImage? = [380, 960, 140].lazy.compactMap { size in
+            let key = ArtworkLoader.cacheKey(gameID: game.id, candidates: coverCandidates, maxPixelSize: size)
+            return ArtworkLoader.shared.cachedArtwork(forKey: key).artwork?.image
+        }.first ?? coverCandidates.lazy.compactMap { url in
+            FileManager.default.fileExists(atPath: url.path) ? UIImage(contentsOfFile: url.path) : nil
+        }.first
         let status = game.remoteSource != nil
             ? "Streaming over SMB • Ren'Py \(engineVersion)"
             : "Loading Ren'Py \(engineVersion)..."

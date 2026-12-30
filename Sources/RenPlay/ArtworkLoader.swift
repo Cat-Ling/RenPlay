@@ -3,6 +3,7 @@
 
 #if canImport(UIKit) && canImport(SwiftUI)
 import Foundation
+import ImageIO
 import RenPlayCore
 import SwiftUI
 import UIKit
@@ -25,36 +26,102 @@ private final class CachedArtworkEntry: NSObject {
     }
 }
 
-@MainActor
-final class ArtworkLoader {
+final class ArtworkLoader: @unchecked Sendable {
     static let shared = ArtworkLoader()
     private let cache = NSCache<NSString, CachedArtworkEntry>()
+    private let decodeQueue = DispatchQueue(label: "com.renplay.artwork.decode", qos: .userInitiated, attributes: .concurrent)
+    private var memoryObserver: NSObjectProtocol?
 
     private init() {
-        cache.countLimit = 250
+        cache.countLimit = 120
+        cache.totalCostLimit = 16 * 1024 * 1024
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
+    }
+
+    deinit {
+        if let memoryObserver {
+            NotificationCenter.default.removeObserver(memoryObserver)
+        }
     }
 
     func invalidateAll() {
         cache.removeAllObjects()
     }
 
-    func loadArtwork(candidates: [URL]) -> ResolvedArtwork? {
-        for url in candidates {
-            guard FileManager.default.fileExists(atPath: url.path) else { continue }
-            let key = cacheKey(for: url) as NSString
-            if let hit = cache.object(forKey: key) {
-                if let art = hit.artwork {
-                    return art
+    func invalidate(forGameID id: UUID) {
+        cache.removeAllObjects()
+        ThumbnailCache.shared.purgeCache(forGameID: id)
+    }
+
+    static func cacheKey(gameID: UUID?, candidates: [URL], maxPixelSize: Int) -> String {
+        let head = candidates.first?.path ?? ""
+        return "\(gameID?.uuidString ?? "g")|\(head)|\(candidates.count)|\(maxPixelSize)"
+    }
+
+    /// O(1) synchronous RAM-only lookup — never touches the filesystem on the main thread.
+    func cachedArtwork(forKey key: String) -> (found: Bool, artwork: ResolvedArtwork?) {
+        if let hit = cache.object(forKey: key as NSString) {
+            return (true, hit.artwork)
+        }
+        return (false, nil)
+    }
+
+    func loadArtwork(
+        gameID: UUID?,
+        candidates: [URL],
+        maxPixelSize: Int = 380
+    ) async -> ResolvedArtwork? {
+        let key = Self.cacheKey(gameID: gameID, candidates: candidates, maxPixelSize: maxPixelSize)
+        if let hit = cache.object(forKey: key as NSString) {
+            return hit.artwork
+        }
+        guard !candidates.isEmpty, !Task.isCancelled else { return nil }
+
+        return await withCheckedContinuation { continuation in
+            decodeQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: nil)
+                    return
                 }
-                continue
-            }
-            let inspected = Self.decodeAndClassify(at: url)
-            cache.setObject(CachedArtworkEntry(inspected), forKey: key)
-            if let inspected {
-                return inspected
+                let result = autoreleasepool { () -> ResolvedArtwork? in
+                    let diskKey = "cover|\(key)"
+                    if let diskHit = ThumbnailCache.shared.loadFromDisk(forKey: diskKey, gameID: gameID),
+                       let cg = diskHit.image.cgImage {
+                        let style = Self.classifyStyle(cgImage: cg)
+                        return style.map { ResolvedArtwork(image: diskHit.image, style: $0) }
+                    }
+
+                    for url in candidates {
+                        guard FileManager.default.fileExists(atPath: url.path) else { continue }
+                        if let resolved = Self.downsampleAndClassify(at: url, maxPixelSize: maxPixelSize) {
+                            let thumb = CachedThumbnail(
+                                image: resolved.image,
+                                pixelWidth: resolved.image.cgImage?.width ?? 0,
+                                pixelHeight: resolved.image.cgImage?.height ?? 0
+                            )
+                            ThumbnailCache.shared.setEntry(thumb, forKey: diskKey, gameID: gameID)
+                            return resolved
+                        }
+                    }
+                    return nil
+                }
+
+                let cost: Int
+                if let cg = result?.image.cgImage {
+                    cost = cg.bytesPerRow * cg.height
+                } else {
+                    cost = 64
+                }
+                self.cache.setObject(CachedArtworkEntry(result), forKey: key as NSString, cost: max(1, cost))
+                continuation.resume(returning: result)
             }
         }
-        return nil
     }
 
     static func decodeValidImage(data: Data) -> UIImage? {
@@ -68,21 +135,28 @@ final class ArtworkLoader {
         return image
     }
 
-    private func cacheKey(for url: URL) -> String {
-        let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        let size = vals?.fileSize ?? -1
-        let mtime = Int64(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)
-        return "\(url.standardizedFileURL.path)|\(size)|\(mtime)"
-    }
-
-    private static func decodeAndClassify(at url: URL) -> ResolvedArtwork? {
-        guard let img = UIImage(contentsOfFile: url.path),
-              let cg = img.cgImage,
-              cg.width > 0,
-              cg.height > 0 else {
+    private static func downsampleAndClassify(at url: URL, maxPixelSize: Int) -> ResolvedArtwork? {
+        let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, srcOpts as CFDictionary) else {
             return nil
         }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary),
+              cg.width > 0, cg.height > 0 else {
+            return nil
+        }
+        guard let style = classifyStyle(cgImage: cg) else {
+            return nil
+        }
+        return ResolvedArtwork(image: UIImage(cgImage: cg), style: style)
+    }
 
+    private static func classifyStyle(cgImage cg: CGImage) -> ArtworkPresentationStyle? {
         let sampleSize = 16
         let bytesPerRow = sampleSize * 4
         var rgba = [UInt8](repeating: 0, count: sampleSize * bytesPerRow)
@@ -97,7 +171,7 @@ final class ArtworkLoader {
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else {
             let maxSide = max(cg.width, cg.height)
-            return ResolvedArtwork(image: img, style: maxSide <= 256 ? .fitWithBackdrop : .fill)
+            return maxSide <= 256 ? .fitWithBackdrop : .fill
         }
 
         ctx.interpolationQuality = .low
@@ -139,7 +213,7 @@ final class ArtworkLoader {
 
         let maxSide = max(cg.width, cg.height)
         let isLogoOrIcon = transparentRatio > 0.15 || maxSide <= 256
-        return ResolvedArtwork(image: img, style: isLogoOrIcon ? .fitWithBackdrop : .fill)
+        return isLogoOrIcon ? .fitWithBackdrop : .fill
     }
 }
 
@@ -148,26 +222,54 @@ struct GameArtworkView: View {
     var accentHexColor: UInt32? = nil
     let candidateURLs: [URL]
     var fitPadding: CGFloat = 6
+    var gameID: UUID? = nil
+    var maxPixelSize: Int = 380
+
+    @State private var loadedKey: String?
+    @State private var loadedArtwork: ResolvedArtwork?
+
+    private var currentKey: String {
+        ArtworkLoader.cacheKey(gameID: gameID, candidates: candidateURLs, maxPixelSize: maxPixelSize)
+    }
 
     var body: some View {
+        let key = currentKey
+        let ram = ArtworkLoader.shared.cachedArtwork(forKey: key)
+        let resolved: ResolvedArtwork? = ram.found ? ram.artwork : (loadedKey == key ? loadedArtwork : nil)
         let accent = Color(hexColor: accentHexColor)
-        if let resolved = ArtworkLoader.shared.loadArtwork(candidates: candidateURLs) {
-            switch resolved.style {
-            case .fill:
-                Image(uiImage: resolved.image)
-                    .resizable()
-                    .scaledToFill()
-            case .fitWithBackdrop:
-                accent.opacity(0.18)
-                    .overlay {
-                        Image(uiImage: resolved.image)
-                            .resizable()
-                            .scaledToFit()
-                            .padding(fitPadding)
-                    }
+
+        Group {
+            if let resolved {
+                switch resolved.style {
+                case .fill:
+                    Image(uiImage: resolved.image)
+                        .resizable()
+                        .scaledToFill()
+                case .fitWithBackdrop:
+                    accent.opacity(0.18)
+                        .overlay {
+                            Image(uiImage: resolved.image)
+                                .resizable()
+                                .scaledToFit()
+                                .padding(fitPadding)
+                        }
+                }
+            } else {
+                GameArtworkFallbackView(title: title, accentHexColor: accentHexColor)
             }
-        } else {
-            GameArtworkFallbackView(title: title, accentHexColor: accentHexColor)
+        }
+        .task(id: key) {
+            if ArtworkLoader.shared.cachedArtwork(forKey: key).found {
+                return
+            }
+            let art = await ArtworkLoader.shared.loadArtwork(
+                gameID: gameID,
+                candidates: candidateURLs,
+                maxPixelSize: maxPixelSize
+            )
+            guard !Task.isCancelled else { return }
+            loadedKey = key
+            loadedArtwork = art
         }
     }
 }

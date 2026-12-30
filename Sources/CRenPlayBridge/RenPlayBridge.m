@@ -2116,6 +2116,9 @@ int renplay_configure_smb_mount(
     char *errorBuf,
     size_t errorBufSize
 ) {
+#if TARGET_OS_IOS
+    signal(SIGPIPE, SIG_IGN);
+#endif
     csmb_credentials_t creds = {
         .host = host,
         .port = port,

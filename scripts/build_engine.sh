@@ -31,15 +31,18 @@ SDK_DIR="$WORK_DIR/sdk"
 MIRROR_REPO="${RENPY_MIRROR_REPO:-Cat-Ling/renpy-renios-mirror}"
 MIRROR_URL="https://github.com/${MIRROR_REPO}/releases/download/${TAG}"
 UPSTREAM_URL="https://github.com/renpy/renpy/releases/download/${TAG}"
+RENPY_ORG_URL="https://www.renpy.org/dl/${VER}"
 
 download_asset() {
     local asset_name="$1"
     local dest_path="$2"
     if curl -fsSL --retry 2 "${MIRROR_URL}/${asset_name}" -o "$dest_path"; then
         echo "Downloaded ${asset_name} from mirror (${MIRROR_REPO})."
+    elif curl -fsSL --retry 2 "${UPSTREAM_URL}/${asset_name}" -o "$dest_path"; then
+        echo "Downloaded ${asset_name} from upstream renpy/renpy."
     else
-        echo "Mirror miss for ${asset_name}; downloading from upstream renpy/renpy..."
-        curl -fsSL --retry 3 "${UPSTREAM_URL}/${asset_name}" -o "$dest_path"
+        echo "Falling back to renpy.org/dl/${VER} for ${asset_name}..."
+        curl -fsSL --retry 3 "${RENPY_ORG_URL}/${asset_name}" -o "$dest_path"
     fi
 }
 
@@ -68,23 +71,21 @@ if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT/renpy" ]; then
     exit 1
 fi
 
-# Locate MetalANGLE.framework (device slice only, never *-simulator)
-METALANGLE_SRC="$(find "$PROTO_DIR" -path "*/ios-arm64/MetalANGLE.framework" -type d | head -n 1)"
+# Locate MetalANGLE.framework (device slice only, never *-simulator). Optional for older 7.4.x builds.
+METALANGLE_SRC="$(find "$PROTO_DIR" -path "*/ios-arm64/MetalANGLE.framework" -type d | head -n 1 || true)"
 if [ -z "$METALANGLE_SRC" ]; then
-    METALANGLE_SRC="$(find "$PROTO_DIR" -name "MetalANGLE.framework" -type d -not -path "*-simulator*" | head -n 1)"
-fi
-if [ -z "$METALANGLE_SRC" ]; then
-    echo "Error: MetalANGLE.framework not found in $PROTO_DIR" >&2
-    exit 1
+    METALANGLE_SRC="$(find "$PROTO_DIR" -name "MetalANGLE.framework" -type d -not -path "*-simulator*" | head -n 1 || true)"
 fi
 
 echo "Found prototype: $PROTO_DIR"
 echo "Found SDK root:  $SDK_ROOT"
-echo "Found MetalANGLE: $METALANGLE_SRC"
-
-# Inspect MetalANGLE.framework: verify whether it is a dynamic framework or static archive
-METALANGLE_BIN="$METALANGLE_SRC/MetalANGLE"
-echo "MetalANGLE file type: $(file "$METALANGLE_BIN")"
+if [ -n "$METALANGLE_SRC" ]; then
+    echo "Found MetalANGLE: $METALANGLE_SRC"
+    METALANGLE_BIN="$METALANGLE_SRC/MetalANGLE"
+    echo "MetalANGLE file type: $(file "$METALANGLE_BIN")"
+else
+    echo "MetalANGLE.framework not present in $PROTO_DIR; linking OpenGLES only."
+fi
 
 # Detect Python version and SDL version from prebuilt libraries
 PY_LIB="$(find "$PREBUILT_DIR" -maxdepth 1 -name 'libpython*.a' | sort -V | tail -n 1)"
@@ -176,12 +177,16 @@ rm -rf "$FW_DIR"
 mkdir -p "$FW_DIR"
 
 # Ensure MetalANGLE binary contains arm64 and thin universal device slices if lipo is available
-METALANGLE_OUT="$OUT_DIR/frameworks/MetalANGLE.framework"
-rm -rf "$METALANGLE_OUT"
-cp -R "$METALANGLE_SRC" "$METALANGLE_OUT"
-if lipo -info "$METALANGLE_OUT/MetalANGLE" 2>/dev/null | grep -q "Architectures in the fat file"; then
-    lipo "$METALANGLE_OUT/MetalANGLE" -thin arm64 -output "$METALANGLE_OUT/MetalANGLE.arm64"
-    mv "$METALANGLE_OUT/MetalANGLE.arm64" "$METALANGLE_OUT/MetalANGLE"
+METALANGLE_LINK_FLAGS=()
+if [ -n "$METALANGLE_SRC" ]; then
+    METALANGLE_OUT="$OUT_DIR/frameworks/MetalANGLE.framework"
+    rm -rf "$METALANGLE_OUT"
+    cp -R "$METALANGLE_SRC" "$METALANGLE_OUT"
+    if lipo -info "$METALANGLE_OUT/MetalANGLE" 2>/dev/null | grep -q "Architectures in the fat file"; then
+        lipo "$METALANGLE_OUT/MetalANGLE" -thin arm64 -output "$METALANGLE_OUT/MetalANGLE.arm64"
+        mv "$METALANGLE_OUT/MetalANGLE.arm64" "$METALANGLE_OUT/MetalANGLE"
+    fi
+    METALANGLE_LINK_FLAGS=("-F" "$(dirname "$METALANGLE_OUT")" "-framework" "MetalANGLE")
 fi
 
 # Collect undefined-symbol hints so SDL input helpers are exported when present in libSDL
@@ -207,15 +212,14 @@ fi
     -install_name "@rpath/${FW_NAME}.framework/${FW_NAME}" \
     -Wl,-rpath,@loader_path/.. \
     -Wl,-rpath,@executable_path/Frameworks \
-    -F "$(dirname "$METALANGLE_OUT")" \
+    ${METALANGLE_LINK_FLAGS[@]+"${METALANGLE_LINK_FLAGS[@]}"} \
     -L "$PREBUILT_DIR" \
     "$WORK_DIR/renplay_entry.o" \
     "${SDL_EXPORT_FLAGS[@]}" \
     -lrenpython \
     -lrenpy \
     "-lpython${PY_VER}" \
-    "${LINKER_LIBS[@]}" \
-    -framework MetalANGLE \
+    ${LINKER_LIBS[@]+"${LINKER_LIBS[@]}"} \
     -framework Metal \
     -framework CoreVideo \
     -framework UIKit \
@@ -234,7 +238,7 @@ fi
     -framework Security \
     -framework StoreKit \
     -framework MobileCoreServices \
-    "${EXTRA_SYS_FRAMEWORKS[@]}" \
+    ${EXTRA_SYS_FRAMEWORKS[@]+"${EXTRA_SYS_FRAMEWORKS[@]}"} \
     -lc++ -lbz2 -lz -liconv \
     -o "$FW_DIR/$FW_NAME"
 
@@ -299,7 +303,9 @@ fi
 
 # Package framework zip and already-thinned MetalANGLE.framework
 (cd "$OUT_DIR/frameworks" && zip -q -r -y "renpy-${VER}-framework.zip" "${FW_NAME}.framework")
-(cd "$OUT_DIR/frameworks" && zip -q -r -y "MetalANGLE-${VER}.framework.zip" "MetalANGLE.framework")
+if [ -n "$METALANGLE_SRC" ] && [ -d "$OUT_DIR/frameworks/MetalANGLE.framework" ]; then
+    (cd "$OUT_DIR/frameworks" && zip -q -r -y "MetalANGLE-${VER}.framework.zip" "MetalANGLE.framework")
+fi
 
 # Assemble Python runtime pack: base/main.py, base/renpy/, base/lib/
 STAGE="$WORK_DIR/engine_stage"

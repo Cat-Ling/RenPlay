@@ -168,6 +168,28 @@ void renplay_bridge_on_screenshot_saved(const char *filePath, int deleteAfterSav
 int renplay_bridge_should_suppress_touch_mouse(void);
 void renplay_bridge_notify_engine_ready(void);
 
+// Lazy runtime bridge for MobileVLCKit.framework (loaded via dlopen RTLD_LOCAL on iOS).
+// State codes: 0=stopped, 1=opening, 2=buffering, 3=playing, 4=paused, 5=ended, 6=error.
+typedef void (*renplay_vlc_state_cb)(void *context, int state, const char *errorMsg);
+typedef void (*renplay_vlc_time_cb)(void *context, double currentSeconds, double durationSeconds);
+typedef void (*renplay_vlc_thumb_cb)(void *context, const uint8_t *imgBytes, size_t imgLen, double durationSeconds, int width, int height);
+
+int renplay_vlc_is_available(void);
+void *renplay_vlc_create(void *drawableView);
+void renplay_vlc_set_callbacks(void *handle, void *context, renplay_vlc_state_cb stateCb, renplay_vlc_time_cb timeCb);
+void renplay_vlc_load_file(void *handle, const char *filePath);
+void renplay_vlc_play(void *handle);
+void renplay_vlc_pause(void *handle);
+void renplay_vlc_stop(void *handle);
+void renplay_vlc_destroy(void *handle);
+void renplay_vlc_seek_seconds(void *handle, double seconds);
+void renplay_vlc_set_position(void *handle, float fraction);
+int renplay_vlc_is_playing(void *handle);
+double renplay_vlc_current_time(void *handle);
+double renplay_vlc_duration(void *handle);
+void renplay_vlc_video_size(void *handle, int *widthOut, int *heightOut);
+void renplay_vlc_generate_thumbnail(const char *filePath, float maxPixelSize, void *context, renplay_vlc_thumb_cb cb);
+
 #ifdef __cplusplus
 }
 #endif

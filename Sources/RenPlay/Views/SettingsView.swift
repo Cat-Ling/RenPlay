@@ -268,8 +268,10 @@ struct SettingsView: View {
         let docsDir = appState.documentsDir
         let total = await Task.detached(priority: .utility) {
             let cacheBytes = Self.directorySize(at: cacheURL)
+            let thumbBytes = ThumbnailCache.shared.diskCacheBytes()
             return store.computeStorageBreakdown(
                 engineCacheBytes: cacheBytes,
+                thumbnailCacheBytes: thumbBytes,
                 documentsDir: docsDir
             ).totalBytes
         }.value
@@ -841,6 +843,7 @@ struct StorageManagerView: View {
                     usageRow(title: "Saves", bytes: breakdown.savesBytes)
                     usageRow(title: "Backups", bytes: breakdown.backupsBytes)
                     usageRow(title: "Screenshots", bytes: breakdown.screenshotsBytes)
+                    usageRow(title: "Thumbnail Cache", bytes: breakdown.thumbnailCacheBytes)
                     usageRow(title: "Exports", bytes: breakdown.exportsBytes)
                     usageRow(title: "Engine Cache", bytes: breakdown.engineCacheBytes)
                 }
@@ -874,6 +877,12 @@ struct StorageManagerView: View {
                 }
 
                 Section("Cleanup") {
+                    Button("Clear Thumbnail Cache", role: .destructive) {
+                        ThumbnailCache.shared.clearAllCaches()
+                        ArtworkLoader.shared.invalidateAll()
+                        Task { await reload() }
+                    }
+                    .disabled(breakdown.thumbnailCacheBytes == 0)
                     Button("Clear Engine Cache", role: .destructive) {
                         do {
                             try appState.launcher.clearEngineCache()
@@ -1066,6 +1075,7 @@ struct StorageManagerView: View {
                 barSlice(color: .green, fraction: Double(b.savesBytes + b.backupsBytes) / Double(total), width: geo.size.width)
                 barSlice(color: .teal, fraction: Double(b.screenshotsBytes) / Double(total), width: geo.size.width)
                 barSlice(color: .orange, fraction: Double(b.engineCacheBytes) / Double(total), width: geo.size.width)
+                barSlice(color: .pink, fraction: Double(b.thumbnailCacheBytes) / Double(total), width: geo.size.width)
                 barSlice(color: .purple, fraction: Double(b.exportsBytes) / Double(total), width: geo.size.width)
             }
             .frame(height: 12)
@@ -1109,8 +1119,10 @@ struct StorageManagerView: View {
                     }
                 }
             }
+            let thumbBytes = ThumbnailCache.shared.diskCacheBytes()
             return store.computeStorageBreakdown(
                 engineCacheBytes: cacheBytes,
+                thumbnailCacheBytes: thumbBytes,
                 documentsDir: docsDir
             )
         }.value

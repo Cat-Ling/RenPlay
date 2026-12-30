@@ -18,16 +18,61 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 
 #define CSMB_FH_CACHE_SLOTS 8
 #define CSMB_BLOCK_SIZE (512u * 1024u)
 #define CSMB_BLOCK_CACHE_SLOTS 64u
 #define CSMB_SMALL_CACHE_THRESHOLD (1024u * 1024u)
-#define CSMB_TIMEOUT_SEC 10
+#define CSMB_TIMEOUT_SEC 6
+#define CSMB_MOUNT_RECONNECT_COOLDOWN_SEC 5
+
+static pthread_once_t g_sigpipe_once = PTHREAD_ONCE_INIT;
+
+static void csmb_ignore_sigpipe_impl(void) {
+    signal(SIGPIPE, SIG_IGN);
+}
+
+static void csmb_ensure_sigpipe_ignored(void) {
+    pthread_once(&g_sigpipe_once, csmb_ignore_sigpipe_impl);
+}
+
+static void csmb_destroy_smb2_safe(struct smb2_context **psmb2, int clean_disconnect) {
+    if (!psmb2 || !*psmb2) {
+        return;
+    }
+    struct smb2_context *smb2 = *psmb2;
+    *psmb2 = NULL;
+    if (clean_disconnect && smb2_get_fd(smb2) >= 0) {
+        smb2_disconnect_share(smb2);
+    }
+    smb2_destroy_context(smb2);
+}
+
+static int csmb_is_transport_error(struct smb2_context *smb2, int rc) {
+    if (!smb2 || smb2_get_fd(smb2) < 0) {
+        return 1;
+    }
+    if (rc == -ETIMEDOUT || rc == -ECONNRESET || rc == -EPIPE ||
+        rc == -EHOSTUNREACH || rc == -ENETUNREACH || rc == -EHOSTDOWN ||
+        rc == -ECONNABORTED || rc == -ECONNREFUSED || rc == -ENOTCONN) {
+        return 1;
+    }
+    uint32_t nterr = (uint32_t)smb2_get_nterror(smb2);
+    if (nterr == 0xC00000C9u || // STATUS_NETWORK_NAME_DELETED
+        nterr == 0xC000020Cu || // STATUS_CONNECTION_DISCONNECTED
+        nterr == 0xC00000A3u || // STATUS_DEVICE_NOT_READY
+        nterr == 0xC000000Eu || // STATUS_NO_SUCH_DEVICE
+        nterr == 0xC0000185u) { // STATUS_IO_DEVICE_ERROR
+        return 1;
+    }
+    return 0;
+}
 
 static void csmb_set_error(char *err_buf, size_t err_len, const char *msg) {
     if (!err_buf || err_len == 0) {
@@ -61,6 +106,23 @@ static void csmb_format_smb_error(
         }
         return;
     }
+    if (nterr == 0xC00000C9u) { // STATUS_NETWORK_NAME_DELETED
+        if (label) {
+            snprintf(err_buf, err_len, "SMB share '%s' was disconnected (the drive may have been unmounted).", label);
+        } else {
+            snprintf(err_buf, err_len, "SMB share was disconnected (the drive may have been unmounted).");
+        }
+        return;
+    }
+    if (nterr == 0xC00000A3u || nterr == 0xC000000Eu || nterr == 0xC0000010u || nterr == 0xC0000185u) {
+        // STATUS_DEVICE_NOT_READY / NO_SUCH_DEVICE / INVALID_DEVICE_REQUEST / IO_DEVICE_ERROR
+        snprintf(err_buf, err_len, "Remote drive or disk is unmounted, asleep, or unavailable.");
+        return;
+    }
+    if (nterr == 0xC000020Cu || nterr == 0xC0000128u) { // STATUS_CONNECTION_DISCONNECTED / FILE_CLOSED
+        snprintf(err_buf, err_len, "Connection to SMB server was lost.");
+        return;
+    }
     if (nterr == 0xC000006Du || nterr == 0xC000006Eu) { // STATUS_LOGON_FAILURE / ACCOUNT_RESTRICTION
         snprintf(err_buf, err_len, "SMB authentication failed. Check username, password, or guest access.");
         return;
@@ -81,7 +143,7 @@ static void csmb_format_smb_error(
         }
         return;
     }
-    if (nterr == 0xC0000034u || nterr == 0xC000003Au || rc == -ENOENT) { // OBJECT/PATH_NAME_NOT_FOUND
+    if (nterr == 0xC0000034u || nterr == 0xC0000039u || nterr == 0xC000003Au || rc == -ENOENT) { // OBJECT/PATH_NAME_NOT_FOUND / OBJECT_PATH_INVALID
         if (label) {
             snprintf(err_buf, err_len, "Remote path '%s' not found on SMB share.", label);
         } else {
@@ -95,6 +157,10 @@ static void csmb_format_smb_error(
     }
     if (rc == -ECONNREFUSED) {
         snprintf(err_buf, err_len, "SMB server refused the connection. Check that file sharing is enabled and the port is correct.");
+        return;
+    }
+    if (rc == -ECONNRESET || rc == -EPIPE || rc == -ECONNABORTED || rc == -ENOTCONN) {
+        snprintf(err_buf, err_len, "Connection to SMB server was reset or lost.");
         return;
     }
     if (rc == -EHOSTUNREACH || rc == -ENETUNREACH || rc == -EHOSTDOWN) {
@@ -219,9 +285,13 @@ static int csmb_connect_attempt(
     const char *password,
     const char *domain,
     struct smb2_context **out_smb2,
+    uint32_t *out_nterr,
     char *err_buf,
     size_t err_len
 ) {
+    if (out_nterr) {
+        *out_nterr = 0u;
+    }
     struct smb2_context *smb2 = smb2_init_context();
     if (!smb2) {
         csmb_set_error(err_buf, err_len, "Failed to allocate SMB2 context.");
@@ -240,10 +310,21 @@ static int csmb_connect_attempt(
 
     int rc = smb2_connect_share(smb2, server_spec, share, user ? user : "");
     if (rc < 0) {
+        if (out_nterr) {
+            *out_nterr = (uint32_t)smb2_get_nterror(smb2);
+        }
         csmb_format_smb_error(smb2, rc, share, err_buf, err_len);
-        smb2_destroy_context(smb2);
+        csmb_destroy_smb2_safe(&smb2, 0);
         return rc;
     }
+
+#ifdef SO_NOSIGPIPE
+    int fd = smb2_get_fd(smb2);
+    if (fd >= 0) {
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
 
     *out_smb2 = smb2;
     return 0;
@@ -273,20 +354,28 @@ static int csmb_open_share_context(
             creds->password ? creds->password : "",
             creds->domain,
             out_smb2,
+            NULL,
             err_buf,
             err_len
         );
     }
 
     // Some NAS servers require an empty anonymous user while Windows/macOS guest shares expect "Guest".
-    int rc = csmb_connect_attempt(server_spec, share, "", "", creds->domain, out_smb2, err_buf, err_len);
+    uint32_t first_nterr = 0u;
+    int rc = csmb_connect_attempt(server_spec, share, "", "", creds->domain, out_smb2, &first_nterr, err_buf, err_len);
     if (rc == 0) {
         return 0;
     }
+    int auth_error = (first_nterr == 0xC000006Du || first_nterr == 0xC000006Eu ||
+                      first_nterr == 0xC0000022u || rc == -EACCES || rc == -EPERM);
+    if (!auth_error) {
+        return rc;
+    }
+
     char first_err[512];
     snprintf(first_err, sizeof(first_err), "%s", (err_buf && err_len > 0) ? err_buf : "");
 
-    int rc_guest = csmb_connect_attempt(server_spec, share, "Guest", "", creds->domain, out_smb2, err_buf, err_len);
+    int rc_guest = csmb_connect_attempt(server_spec, share, "Guest", "", creds->domain, out_smb2, NULL, err_buf, err_len);
     if (rc_guest == 0) {
         return 0;
     }
@@ -356,6 +445,7 @@ int csmb_list_shares(
     char *err_buf,
     size_t err_len
 ) {
+    csmb_ensure_sigpipe_ignored();
     if (!out_list) {
         return -EINVAL;
     }
@@ -373,9 +463,8 @@ int csmb_list_shares(
     state.list = out_list;
 
     if (smb2_share_enum_async(smb2, SHARE_INFO_1, csmb_share_enum_cb, &state) != 0) {
-        csmb_set_error(err_buf, err_len, smb2_get_error(smb2));
-        smb2_disconnect_share(smb2);
-        smb2_destroy_context(smb2);
+        csmb_format_smb_error(smb2, -EIO, "IPC$", err_buf, err_len);
+        csmb_destroy_smb2_safe(&smb2, 0);
         return -EIO;
     }
 
@@ -383,14 +472,19 @@ int csmb_list_shares(
     while (!state.finished) {
         if (time(NULL) - started > CSMB_TIMEOUT_SEC) {
             csmb_set_error(err_buf, err_len, "Timed out enumerating SMB shares.");
-            smb2_disconnect_share(smb2);
-            smb2_destroy_context(smb2);
+            csmb_destroy_smb2_safe(&smb2, 0);
             csmb_free_share_list(out_list);
             return -ETIMEDOUT;
         }
         struct pollfd pfd;
         memset(&pfd, 0, sizeof(pfd));
         pfd.fd = smb2_get_fd(smb2);
+        if (pfd.fd < 0) {
+            csmb_set_error(err_buf, err_len, "Connection to SMB server was lost.");
+            csmb_destroy_smb2_safe(&smb2, 0);
+            csmb_free_share_list(out_list);
+            return -ECONNRESET;
+        }
         pfd.events = (short)smb2_which_events(smb2);
         int prc = poll(&pfd, 1, 1000);
         if (prc < 0) {
@@ -398,24 +492,21 @@ int csmb_list_shares(
                 continue;
             }
             csmb_set_error(err_buf, err_len, strerror(errno));
-            smb2_disconnect_share(smb2);
-            smb2_destroy_context(smb2);
+            csmb_destroy_smb2_safe(&smb2, 0);
             csmb_free_share_list(out_list);
             return -errno;
         }
         if (pfd.revents != 0) {
             if (smb2_service(smb2, pfd.revents) < 0) {
-                csmb_set_error(err_buf, err_len, smb2_get_error(smb2));
-                smb2_disconnect_share(smb2);
-                smb2_destroy_context(smb2);
+                csmb_format_smb_error(smb2, -ECONNRESET, "IPC$", err_buf, err_len);
+                csmb_destroy_smb2_safe(&smb2, 0);
                 csmb_free_share_list(out_list);
                 return -EIO;
             }
         }
     }
 
-    smb2_disconnect_share(smb2);
-    smb2_destroy_context(smb2);
+    csmb_destroy_smb2_safe(&smb2, 1);
 
     if (state.status != 0) {
         csmb_set_error(err_buf, err_len, state.err_msg[0] ? state.err_msg : "Failed to list SMB shares.");
@@ -442,13 +533,14 @@ struct csmb_conn {
     struct smb2_context *smb2;
     struct smb2fh *cached_fh;
     char *cached_path;
+    int transport_broken;
 };
 
 static void csmb_conn_close_cached_fh(csmb_conn_t *conn) {
     if (!conn) {
         return;
     }
-    if (conn->cached_fh && conn->smb2) {
+    if (conn->cached_fh && conn->smb2 && !conn->transport_broken && smb2_get_fd(conn->smb2) >= 0) {
         smb2_close(conn->smb2, conn->cached_fh);
     }
     conn->cached_fh = NULL;
@@ -462,14 +554,14 @@ csmb_conn_t *csmb_connect(
     char *err_buf,
     size_t err_len
 ) {
+    csmb_ensure_sigpipe_ignored();
     struct smb2_context *smb2 = NULL;
     if (csmb_open_share_context(creds, share, &smb2, err_buf, err_len) < 0) {
         return NULL;
     }
     csmb_conn_t *conn = calloc(1, sizeof(csmb_conn_t));
     if (!conn) {
-        smb2_disconnect_share(smb2);
-        smb2_destroy_context(smb2);
+        csmb_destroy_smb2_safe(&smb2, 0);
         csmb_set_error(err_buf, err_len, "Out of memory.");
         return NULL;
     }
@@ -482,12 +574,15 @@ void csmb_disconnect(csmb_conn_t *conn) {
         return;
     }
     csmb_conn_close_cached_fh(conn);
-    if (conn->smb2) {
-        smb2_disconnect_share(conn->smb2);
-        smb2_destroy_context(conn->smb2);
-        conn->smb2 = NULL;
-    }
+    csmb_destroy_smb2_safe(&conn->smb2, !conn->transport_broken);
     free(conn);
+}
+
+int csmb_conn_is_broken(const csmb_conn_t *conn) {
+    if (!conn || !conn->smb2 || conn->transport_broken || smb2_get_fd(conn->smb2) < 0) {
+        return 1;
+    }
+    return 0;
 }
 
 int csmb_conn_list_dir(
@@ -500,6 +595,11 @@ int csmb_conn_list_dir(
     if (!conn || !conn->smb2 || !out_list) {
         return -EINVAL;
     }
+    if (conn->transport_broken || smb2_get_fd(conn->smb2) < 0) {
+        conn->transport_broken = 1;
+        csmb_set_error(err_buf, err_len, "Connection to SMB server was lost.");
+        return -ENOTCONN;
+    }
     out_list->items = NULL;
     out_list->count = 0;
 
@@ -511,8 +611,12 @@ int csmb_conn_list_dir(
 
     struct smb2dir *dir = smb2_opendir(conn->smb2, norm);
     if (!dir) {
-        csmb_format_smb_error(conn->smb2, -ENOENT, norm, err_buf, err_len);
-        return -EIO;
+        int rc = (smb2_get_fd(conn->smb2) < 0) ? -ECONNRESET : -EIO;
+        if (csmb_is_transport_error(conn->smb2, rc)) {
+            conn->transport_broken = 1;
+        }
+        csmb_format_smb_error(conn->smb2, rc, norm, err_buf, err_len);
+        return rc;
     }
 
     size_t cap = 32;
@@ -577,6 +681,11 @@ int csmb_conn_stat(
     if (!conn || !conn->smb2) {
         return -EINVAL;
     }
+    if (conn->transport_broken || smb2_get_fd(conn->smb2) < 0) {
+        conn->transport_broken = 1;
+        csmb_set_error(err_buf, err_len, "Connection to SMB server was lost.");
+        return -ENOTCONN;
+    }
     char norm[2048];
     if (csmb_normalize_rel_path(rel_path, norm, sizeof(norm)) < 0) {
         csmb_set_error(err_buf, err_len, "Invalid SMB path.");
@@ -586,6 +695,9 @@ int csmb_conn_stat(
     memset(&st, 0, sizeof(st));
     int rc = smb2_stat(conn->smb2, norm, &st);
     if (rc < 0) {
+        if (csmb_is_transport_error(conn->smb2, rc)) {
+            conn->transport_broken = 1;
+        }
         csmb_format_smb_error(conn->smb2, rc, norm, err_buf, err_len);
         return rc;
     }
@@ -636,6 +748,11 @@ ssize_t csmb_conn_pread(
     if (length == 0) {
         return 0;
     }
+    if (conn->transport_broken || smb2_get_fd(conn->smb2) < 0) {
+        conn->transport_broken = 1;
+        csmb_set_error(err_buf, err_len, "Connection to SMB server was lost.");
+        return -ENOTCONN;
+    }
     char norm[2048];
     if (csmb_normalize_rel_path(rel_path, norm, sizeof(norm)) < 0 || norm[0] == '\0') {
         csmb_set_error(err_buf, err_len, "Invalid SMB file path.");
@@ -646,8 +763,12 @@ ssize_t csmb_conn_pread(
         csmb_conn_close_cached_fh(conn);
         struct smb2fh *fh = smb2_open(conn->smb2, norm, O_RDONLY);
         if (!fh) {
-            csmb_set_error(err_buf, err_len, smb2_get_error(conn->smb2));
-            return -EIO;
+            int rc = (smb2_get_fd(conn->smb2) < 0) ? -ECONNRESET : -EIO;
+            if (csmb_is_transport_error(conn->smb2, rc)) {
+                conn->transport_broken = 1;
+            }
+            csmb_format_smb_error(conn->smb2, rc, norm, err_buf, err_len);
+            return rc;
         }
         conn->cached_fh = fh;
         conn->cached_path = csmb_strdup_safe(norm);
@@ -655,7 +776,10 @@ ssize_t csmb_conn_pread(
 
     ssize_t n = csmb_pread_loop(conn->smb2, conn->cached_fh, offset, (uint8_t *)buf, length);
     if (n < 0) {
-        csmb_set_error(err_buf, err_len, smb2_get_error(conn->smb2));
+        if (csmb_is_transport_error(conn->smb2, (int)n)) {
+            conn->transport_broken = 1;
+        }
+        csmb_format_smb_error(conn->smb2, (int)n, norm, err_buf, err_len);
         csmb_conn_close_cached_fh(conn);
     }
     return n;
@@ -675,6 +799,11 @@ int csmb_conn_read_file(
     }
     *out_buf = NULL;
     *out_len = 0;
+    if (conn->transport_broken || smb2_get_fd(conn->smb2) < 0) {
+        conn->transport_broken = 1;
+        csmb_set_error(err_buf, err_len, "Connection to SMB server was lost.");
+        return -ENOTCONN;
+    }
 
     char norm[2048];
     if (csmb_normalize_rel_path(rel_path, norm, sizeof(norm)) < 0 || norm[0] == '\0') {
@@ -685,36 +814,56 @@ int csmb_conn_read_file(
     csmb_conn_close_cached_fh(conn);
     struct smb2fh *fh = smb2_open(conn->smb2, norm, O_RDONLY);
     if (!fh) {
-        csmb_set_error(err_buf, err_len, smb2_get_error(conn->smb2));
-        return -ENOENT;
+        int rc = (smb2_get_fd(conn->smb2) < 0) ? -ECONNRESET : -ENOENT;
+        if (csmb_is_transport_error(conn->smb2, rc)) {
+            conn->transport_broken = 1;
+        }
+        csmb_format_smb_error(conn->smb2, rc, norm, err_buf, err_len);
+        return rc;
     }
 
     struct smb2_stat_64 st;
     memset(&st, 0, sizeof(st));
-    if (smb2_fstat(conn->smb2, fh, &st) < 0) {
-        csmb_set_error(err_buf, err_len, smb2_get_error(conn->smb2));
-        smb2_close(conn->smb2, fh);
+    int stat_rc = smb2_fstat(conn->smb2, fh, &st);
+    if (stat_rc < 0) {
+        int broken = csmb_is_transport_error(conn->smb2, stat_rc);
+        if (broken) {
+            conn->transport_broken = 1;
+        }
+        csmb_format_smb_error(conn->smb2, stat_rc, norm, err_buf, err_len);
+        if (!broken && smb2_get_fd(conn->smb2) >= 0) {
+            smb2_close(conn->smb2, fh);
+        }
         return -EIO;
     }
     if (max_bytes > 0 && st.smb2_size > (uint64_t)max_bytes) {
         csmb_set_error(err_buf, err_len, "Remote file exceeds maximum read limit.");
-        smb2_close(conn->smb2, fh);
+        if (!conn->transport_broken && smb2_get_fd(conn->smb2) >= 0) {
+            smb2_close(conn->smb2, fh);
+        }
         return -EFBIG;
     }
 
     size_t target_len = (size_t)st.smb2_size;
     uint8_t *data = malloc(target_len > 0 ? target_len : 1);
     if (!data) {
-        smb2_close(conn->smb2, fh);
+        if (!conn->transport_broken && smb2_get_fd(conn->smb2) >= 0) {
+            smb2_close(conn->smb2, fh);
+        }
         return -ENOMEM;
     }
 
     ssize_t got = target_len > 0 ? csmb_pread_loop(conn->smb2, fh, 0, data, target_len) : 0;
-    smb2_close(conn->smb2, fh);
+    if (got >= 0 && !conn->transport_broken && smb2_get_fd(conn->smb2) >= 0) {
+        smb2_close(conn->smb2, fh);
+    }
 
     if (got < 0) {
+        if (csmb_is_transport_error(conn->smb2, (int)got)) {
+            conn->transport_broken = 1;
+        }
+        csmb_format_smb_error(conn->smb2, (int)got, norm, err_buf, err_len);
         free(data);
-        csmb_set_error(err_buf, err_len, "Failed reading remote SMB file.");
         return (int)got;
     }
 
@@ -744,6 +893,8 @@ typedef struct {
 
 typedef struct {
     int active;
+    int transport_broken;
+    time_t last_fail_time;
     char *host;
     int port;
     char *username;
@@ -761,9 +912,10 @@ typedef struct {
 static pthread_mutex_t g_mount_lock = PTHREAD_MUTEX_INITIALIZER;
 static csmb_mount_state_t g_mount = {0};
 
-static void csmb_mount_close_all_handles_locked(void) {
+static void csmb_mount_close_all_handles_locked(int send_close) {
     for (int i = 0; i < CSMB_FH_CACHE_SLOTS; i++) {
-        if (g_mount.fh_cache[i].fh && g_mount.smb2) {
+        if (send_close && !g_mount.transport_broken && g_mount.fh_cache[i].fh &&
+            g_mount.smb2 && smb2_get_fd(g_mount.smb2) >= 0) {
             smb2_close(g_mount.smb2, g_mount.fh_cache[i].fh);
         }
         g_mount.fh_cache[i].fh = NULL;
@@ -786,13 +938,9 @@ static void csmb_mount_clear_blocks_locked(void) {
 }
 
 static void csmb_mount_reset_locked(void) {
-    csmb_mount_close_all_handles_locked();
+    csmb_mount_close_all_handles_locked(!g_mount.transport_broken);
     csmb_mount_clear_blocks_locked();
-    if (g_mount.smb2) {
-        smb2_disconnect_share(g_mount.smb2);
-        smb2_destroy_context(g_mount.smb2);
-        g_mount.smb2 = NULL;
-    }
+    csmb_destroy_smb2_safe(&g_mount.smb2, !g_mount.transport_broken);
     free(g_mount.host);
     free(g_mount.username);
     free(g_mount.password);
@@ -802,13 +950,16 @@ static void csmb_mount_reset_locked(void) {
     memset(&g_mount, 0, sizeof(g_mount));
 }
 
-static int csmb_mount_reconnect_locked(char *err_buf, size_t err_len) {
-    csmb_mount_close_all_handles_locked();
-    if (g_mount.smb2) {
-        smb2_disconnect_share(g_mount.smb2);
-        smb2_destroy_context(g_mount.smb2);
-        g_mount.smb2 = NULL;
+static int csmb_mount_reconnect_locked(char *err_buf, size_t err_len, int respect_cooldown) {
+    if (respect_cooldown && g_mount.last_fail_time != 0) {
+        time_t elapsed = time(NULL) - g_mount.last_fail_time;
+        if (elapsed >= 0 && elapsed < CSMB_MOUNT_RECONNECT_COOLDOWN_SEC) {
+            csmb_set_error(err_buf, err_len, "SMB server is temporarily unavailable.");
+            return -EHOSTUNREACH;
+        }
     }
+    csmb_mount_close_all_handles_locked(0);
+    csmb_destroy_smb2_safe(&g_mount.smb2, 0);
     csmb_credentials_t creds = {
         .host = g_mount.host,
         .port = g_mount.port,
@@ -817,7 +968,15 @@ static int csmb_mount_reconnect_locked(char *err_buf, size_t err_len) {
         .domain = g_mount.domain,
         .is_guest = g_mount.is_guest,
     };
-    return csmb_open_share_context(&creds, g_mount.share, &g_mount.smb2, err_buf, err_len);
+    int rc = csmb_open_share_context(&creds, g_mount.share, &g_mount.smb2, err_buf, err_len);
+    if (rc < 0) {
+        g_mount.last_fail_time = time(NULL);
+        g_mount.transport_broken = 1;
+        return rc;
+    }
+    g_mount.last_fail_time = 0;
+    g_mount.transport_broken = 0;
+    return 0;
 }
 
 int csmb_mount_configure(
@@ -827,6 +986,7 @@ int csmb_mount_configure(
     char *err_buf,
     size_t err_len
 ) {
+    csmb_ensure_sigpipe_ignored();
     if (!creds || !creds->host || !share) {
         csmb_set_error(err_buf, err_len, "Missing SMB mount configuration.");
         return -EINVAL;
@@ -850,7 +1010,7 @@ int csmb_mount_configure(
     g_mount.share = csmb_strdup_safe(share);
     g_mount.base_rel_path = csmb_strdup_safe(norm_base);
 
-    int rc = csmb_mount_reconnect_locked(err_buf, err_len);
+    int rc = csmb_mount_reconnect_locked(err_buf, err_len, 0);
     if (rc < 0) {
         csmb_mount_reset_locked();
         pthread_mutex_unlock(&g_mount_lock);
@@ -904,8 +1064,8 @@ int csmb_mount_is_active(void) {
 }
 
 static struct smb2fh *csmb_mount_acquire_fh_locked(const char *share_rel_path, int *out_err) {
-    if (!g_mount.smb2) {
-        if (csmb_mount_reconnect_locked(NULL, 0) < 0) {
+    if (!g_mount.smb2 || g_mount.transport_broken || smb2_get_fd(g_mount.smb2) < 0) {
+        if (csmb_mount_reconnect_locked(NULL, 0, 1) < 0) {
             if (out_err) *out_err = -ENOTCONN;
             return NULL;
         }
@@ -932,22 +1092,27 @@ static struct smb2fh *csmb_mount_acquire_fh_locked(const char *share_rel_path, i
     struct smb2fh *fh = smb2_open(g_mount.smb2, share_rel_path, O_RDONLY);
     if (!fh) {
         uint32_t nterr = (uint32_t)smb2_get_nterror(g_mount.smb2);
-        // Reconnect once unless the server returned a definitive file or permission error.
-        int definitive_err = (nterr == 0xC0000034u || nterr == 0xC000003Au ||
-                              nterr == 0xC0000022u || nterr == 0xC00000BAu);
+        // Reconnect once unless the server returned a definitive file, permission, or unmounted-disk error.
+        int definitive_err = (nterr == 0xC0000034u || nterr == 0xC0000039u ||
+                              nterr == 0xC000003Au || nterr == 0xC0000022u ||
+                              nterr == 0xC00000BAu || nterr == 0xC00000CCu ||
+                              nterr == 0xC00000A3u || nterr == 0xC000000Eu);
+        if (csmb_is_transport_error(g_mount.smb2, 0)) {
+            g_mount.transport_broken = 1;
+        }
         if (!definitive_err) {
-            if (csmb_mount_reconnect_locked(NULL, 0) == 0) {
+            if (csmb_mount_reconnect_locked(NULL, 0, 1) == 0) {
                 fh = smb2_open(g_mount.smb2, share_rel_path, O_RDONLY);
             }
         }
         if (!fh) {
-            if (out_err) *out_err = -ENOENT;
+            if (out_err) *out_err = definitive_err ? -ENOENT : -ENOTCONN;
             return NULL;
         }
     }
 
     int slot = empty_idx >= 0 ? empty_idx : lru_idx;
-    if (g_mount.fh_cache[slot].fh && g_mount.smb2) {
+    if (g_mount.fh_cache[slot].fh && g_mount.smb2 && !g_mount.transport_broken && smb2_get_fd(g_mount.smb2) >= 0) {
         smb2_close(g_mount.smb2, g_mount.fh_cache[slot].fh);
     }
     free(g_mount.fh_cache[slot].rel_path);
@@ -961,7 +1126,7 @@ static void csmb_mount_invalidate_fh_locked(const char *share_rel_path) {
     for (int i = 0; i < CSMB_FH_CACHE_SLOTS; i++) {
         if (g_mount.fh_cache[i].fh && g_mount.fh_cache[i].rel_path &&
             strcmp(g_mount.fh_cache[i].rel_path, share_rel_path) == 0) {
-            if (g_mount.smb2) {
+            if (g_mount.smb2 && !g_mount.transport_broken && smb2_get_fd(g_mount.smb2) >= 0) {
                 smb2_close(g_mount.smb2, g_mount.fh_cache[i].fh);
             }
             g_mount.fh_cache[i].fh = NULL;
@@ -988,8 +1153,11 @@ static ssize_t csmb_mount_raw_pread_locked(
         if (got >= 0) {
             return got;
         }
+        if (csmb_is_transport_error(g_mount.smb2, (int)got)) {
+            g_mount.transport_broken = 1;
+        }
         csmb_mount_invalidate_fh_locked(share_rel_path);
-        if (csmb_mount_reconnect_locked(NULL, 0) < 0) {
+        if (attempt == 0 && csmb_mount_reconnect_locked(NULL, 0, 1) < 0) {
             return got;
         }
     }

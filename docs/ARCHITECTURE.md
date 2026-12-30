@@ -30,6 +30,7 @@ iOS scene-based apps require `UIWindow.windowScene` on newly created SDL windows
 - `VideoPlayer` (backed by `RenPlayVideoView` / `AVPlayerLayer` and `AVPlayer`) presents a fullscreen video layer inside the game window's root view controller when Ren'Py requests hardware video playback.
 - `Log` (`+[Log log:]`) forwards engine log messages through `NSLog` and appends them to `renplay_session.log`.
 - `RenPlayRuntimeBridge` exposes `smbPreadSymbolAddress` for pyobjus fallback lookup alongside `ctypes.CDLL(None)`.
+- `RenPlayVLCMediaPlayer` ([RenPlayVLCBridge.m](../Sources/CRenPlayBridge/RenPlayVLCBridge.m)) lazily `dlopen`s `MobileVLCKit.framework` with `RTLD_LOCAL` so Gallery playback of non-native videos (`.webm`, `.ogv`, `.mkv`, `.avi`) and audio (`.ogg`, `.opus`, `.flac`) stays symbol-isolated from `renpy*.framework`.
 
 ## 3. Bootstrap (`engine_main.py`) & Runtime Overrides (`99renplay_overrides.rpy`)
 

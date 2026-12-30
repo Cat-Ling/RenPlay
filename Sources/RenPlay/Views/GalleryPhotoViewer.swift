@@ -17,7 +17,11 @@ struct AssetThumbView: View {
     let item: AssetItem
     let aspectFit: Bool
     let showFilename: Bool
+    var gameID: UUID? = nil
+    var smbReader: SMBPooledReader? = nil
+    var reloadToken: Int = 0
     let onDimensionsDecoded: (Int, Int) -> Void
+    var onSMBError: ((String) -> Void)? = nil
 
     @State private var loadState: LoadState = .loading
 
@@ -43,8 +47,7 @@ struct AssetThumbView: View {
                         .font(.body)
                         .foregroundStyle(.tertiary)
                 case .loading:
-                    ProgressView()
-                        .controlSize(.small)
+                    Color.clear
                 }
             }
             .clipped()
@@ -67,8 +70,9 @@ struct AssetThumbView: View {
                 }
             }
             .contentShape(.rect)
-            .task(id: item.id) {
-                if let cached = ThumbnailCache.shared.entry(forKey: item.id) {
+            .task(id: "\(item.id)#\(reloadToken)") {
+                let key = ThumbnailCache.cacheKey(for: item, maxPixelSize: 260)
+                if let cached = ThumbnailCache.shared.entry(forKey: key) {
                     loadState = .loaded(cached)
                     if cached.pixelWidth > 0 && cached.pixelHeight > 0 {
                         onDimensionsDecoded(cached.pixelWidth, cached.pixelHeight)
@@ -76,21 +80,28 @@ struct AssetThumbView: View {
                     return
                 }
                 loadState = .loading
-                let src = item
-                let loaded = await Task.detached(priority: .utility) { () -> CachedThumbnail? in
-                    guard let data = src.loadData() else { return nil }
-                    return ThumbnailCache.downsampleThumbnail(data: data, maxPixelSize: 360)
-                }.value
+                let result = await GalleryThumbnailLoader.shared.loadThumbnail(
+                    for: item,
+                    gameID: gameID,
+                    maxPixelSize: 260,
+                    smbReader: smbReader
+                )
                 guard !Task.isCancelled else { return }
-                if let loaded {
-                    ThumbnailCache.shared.setEntry(loaded, forKey: src.id)
+                if let loaded = result.thumbnail {
                     loadState = .loaded(loaded)
                     if loaded.pixelWidth > 0 && loaded.pixelHeight > 0 {
                         onDimensionsDecoded(loaded.pixelWidth, loaded.pixelHeight)
                     }
                 } else {
                     loadState = .failed
+                    if let err = result.smbError {
+                        onSMBError?(err)
+                    }
                 }
+            }
+            .onDisappear {
+                // Release decoded cell bitmap once scrolled off-screen so thousands of cells don't pin RAM.
+                loadState = .loading
             }
     }
 }
@@ -99,6 +110,8 @@ struct AssetThumbView: View {
 
 struct FullscreenGalleryViewer: View {
     let items: [AssetItem]
+    var gameID: UUID? = nil
+    var smbReader: SMBPooledReader? = nil
 
     @State private var currentIndex: Int
     @State private var showChrome = true
@@ -113,8 +126,10 @@ struct FullscreenGalleryViewer: View {
 
     @Environment(\.dismiss) private var dismiss
 
-    init(items: [AssetItem], initialID: String) {
+    init(items: [AssetItem], initialID: String, gameID: UUID? = nil, smbReader: SMBPooledReader? = nil) {
         self.items = items
+        self.gameID = gameID
+        self.smbReader = smbReader
         let idx = items.firstIndex(where: { $0.id == initialID }) ?? 0
         _currentIndex = State(initialValue: idx)
     }
@@ -143,6 +158,7 @@ struct FullscreenGalleryViewer: View {
                     items: items,
                     currentIndex: $currentIndex,
                     showCheckerboard: showCheckerboard,
+                    smbReader: smbReader,
                     onSingleTap: {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             showChrome.toggle()
@@ -278,7 +294,9 @@ struct FullscreenGalleryViewer: View {
                 if items.count > 1 {
                     PhotoFilmstripScrubber(
                         items: items,
-                        currentIndex: $currentIndex
+                        currentIndex: $currentIndex,
+                        gameID: gameID,
+                        smbReader: smbReader
                     )
                     .padding(.vertical, 8)
                 }
@@ -330,8 +348,9 @@ struct FullscreenGalleryViewer: View {
 
     private func exportCurrentForShare() {
         guard let item = currentItem else { return }
+        let reader = smbReader
         Task.detached(priority: .userInitiated) {
-            guard let data = item.loadData() else {
+            guard let data = item.loadData(smbReader: reader) else {
                 await MainActor.run {
                     showToast("Unable to export image")
                 }
@@ -355,6 +374,7 @@ struct FullscreenGalleryViewer: View {
 
     private func saveCurrentToPhotos() {
         guard let item = currentItem else { return }
+        let reader = smbReader
         Task {
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard status == .authorized || status == .limited else {
@@ -362,7 +382,7 @@ struct FullscreenGalleryViewer: View {
                 return
             }
             let data = await Task.detached(priority: .userInitiated) {
-                item.loadData()
+                item.loadData(smbReader: reader)
             }.value
             guard let data else {
                 showToast("Unable to load image")
@@ -400,6 +420,8 @@ struct FullscreenGalleryViewer: View {
 private struct PhotoFilmstripScrubber: View {
     let items: [AssetItem]
     @Binding var currentIndex: Int
+    var gameID: UUID? = nil
+    var smbReader: SMBPooledReader? = nil
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -408,7 +430,7 @@ private struct PhotoFilmstripScrubber: View {
                     ForEach(items.indices, id: \.self) { idx in
                         let item = items[idx]
                         let isSelected = idx == currentIndex
-                        FilmstripThumbCell(item: item, isSelected: isSelected)
+                        FilmstripThumbCell(item: item, isSelected: isSelected, gameID: gameID, smbReader: smbReader)
                             .id(idx)
                             .padding(.horizontal, isSelected ? 6 : 0)
                             .onTapGesture {
@@ -434,6 +456,8 @@ private struct PhotoFilmstripScrubber: View {
 private struct FilmstripThumbCell: View {
     let item: AssetItem
     let isSelected: Bool
+    var gameID: UUID? = nil
+    var smbReader: SMBPooledReader? = nil
 
     @State private var thumb: UIImage?
 
@@ -457,20 +481,22 @@ private struct FilmstripThumbCell: View {
             }
             .animation(.easeOut(duration: 0.16), value: isSelected)
             .task(id: item.id) {
-                if let cached = ThumbnailCache.shared.image(forKey: item.id) {
+                let gridKey = ThumbnailCache.cacheKey(for: item, maxPixelSize: 260)
+                if let cached = ThumbnailCache.shared.image(forKey: gridKey) {
                     thumb = cached
                     return
                 }
-                let src = item
-                let loaded = await Task.detached(priority: .utility) { () -> CachedThumbnail? in
-                    guard let data = src.loadData() else { return nil }
-                    return ThumbnailCache.downsampleThumbnail(data: data, maxPixelSize: 160)
-                }.value
+                let result = await GalleryThumbnailLoader.shared.loadThumbnail(
+                    for: item,
+                    gameID: gameID,
+                    maxPixelSize: 120,
+                    smbReader: smbReader
+                )
                 guard !Task.isCancelled else { return }
-                if let loaded {
-                    ThumbnailCache.shared.setEntry(loaded, forKey: src.id)
-                    thumb = loaded.image
-                }
+                thumb = result.thumbnail?.image
+            }
+            .onDisappear {
+                thumb = nil
             }
     }
 }
@@ -481,6 +507,7 @@ private struct PhotosPageViewController: UIViewControllerRepresentable {
     let items: [AssetItem]
     @Binding var currentIndex: Int
     let showCheckerboard: Bool
+    var smbReader: SMBPooledReader? = nil
     let onSingleTap: () -> Void
     let onImageDecoded: (String, DecodedImageMeta) -> Void
     let onDismissDragChanged: (CGSize, CGFloat) -> Void
@@ -554,6 +581,7 @@ private struct PhotosPageViewController: UIViewControllerRepresentable {
                 pageIndex: clamped,
                 item: item,
                 showCheckerboard: parent.showCheckerboard,
+                smbReader: parent.smbReader,
                 onSingleTap: { [weak self] in
                     self?.parent.onSingleTap()
                 },
@@ -651,6 +679,7 @@ private struct PhotosPageViewController: UIViewControllerRepresentable {
 private final class PhotoPageViewController: UIViewController {
     let pageIndex: Int
     private let item: AssetItem
+    private let smbReader: SMBPooledReader?
     private let scrollView = ZoomablePhotoScrollView()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let errorLabel = UILabel()
@@ -666,11 +695,13 @@ private final class PhotoPageViewController: UIViewController {
         pageIndex: Int,
         item: AssetItem,
         showCheckerboard: Bool,
+        smbReader: SMBPooledReader? = nil,
         onSingleTap: @escaping () -> Void,
         onImageDecoded: @escaping (String, DecodedImageMeta) -> Void
     ) {
         self.pageIndex = pageIndex
         self.item = item
+        self.smbReader = smbReader
         self.onImageDecoded = onImageDecoded
         super.init(nibName: nil, bundle: nil)
 
@@ -721,24 +752,19 @@ private final class PhotoPageViewController: UIViewController {
         ])
 
         // Show cached thumbnail immediately so there is no blank flash while full-res decodes.
-        if let cached = ThumbnailCache.shared.image(forKey: item.id) {
+        let thumbKey = ThumbnailCache.cacheKey(for: item, maxPixelSize: 260)
+        if let cached = ThumbnailCache.shared.image(forKey: thumbKey) {
             scrollView.setImage(cached, preserveZoom: false)
         } else {
             spinner.startAnimating()
         }
 
         let targetItem = item
+        let reader = smbReader
         loadTask = Task { [weak self] in
             let decoded = await Task.detached(priority: .userInitiated) { () -> (UIImage, DecodedImageMeta)? in
-                guard let data = targetItem.loadData(), let image = UIImage(data: data) else {
-                    return nil
-                }
-                let meta = DecodedImageMeta(
-                    pixelWidth: Int((image.size.width * image.scale).rounded()),
-                    pixelHeight: Int((image.size.height * image.scale).rounded()),
-                    byteCount: data.count
-                )
-                return (image, meta)
+                guard !Task.isCancelled else { return nil }
+                return ThumbnailCache.downsampleFullscreen(from: targetItem, maxPixelSize: 2560, smbReader: reader)
             }.value
 
             guard !Task.isCancelled, let self else { return }

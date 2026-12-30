@@ -542,9 +542,10 @@ public struct StorageBreakdown: Sendable {
     public let exportsBytes: Int64
     public let engineCacheBytes: Int64
     public let screenshotsBytes: Int64
+    public let thumbnailCacheBytes: Int64
 
     public var totalBytes: Int64 {
-        totalGamesBytes + savesBytes + backupsBytes + exportsBytes + engineCacheBytes + screenshotsBytes
+        totalGamesBytes + savesBytes + backupsBytes + exportsBytes + engineCacheBytes + screenshotsBytes + thumbnailCacheBytes
     }
 
     public init(
@@ -554,7 +555,8 @@ public struct StorageBreakdown: Sendable {
         backupsBytes: Int64,
         exportsBytes: Int64,
         engineCacheBytes: Int64,
-        screenshotsBytes: Int64 = 0
+        screenshotsBytes: Int64 = 0,
+        thumbnailCacheBytes: Int64 = 0
     ) {
         self.games = games
         self.totalGamesBytes = totalGamesBytes
@@ -563,6 +565,7 @@ public struct StorageBreakdown: Sendable {
         self.exportsBytes = exportsBytes
         self.engineCacheBytes = engineCacheBytes
         self.screenshotsBytes = screenshotsBytes
+        self.thumbnailCacheBytes = thumbnailCacheBytes
     }
 }
 

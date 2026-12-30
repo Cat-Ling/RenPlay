@@ -62,3 +62,25 @@ echo "Installed frameworks:"
 ls -1 "$FW_DIR"
 echo "Installed engine archives:"
 ls -1 "$ENG_DIR"
+
+# Optional dynamic MobileVLCKit.framework for Gallery playback of WebM/OGV/MKV/OGG media.
+VLC_VERSION="${RENPLAY_VLCKIT_VERSION:-3.7.5}"
+VLC_URL="${RENPLAY_VLCKIT_URL:-https://download.videolan.org/pub/cocoapods/prod/MobileVLCKit-3.7.5-a213fd11-6de05adc.tar.xz}"
+VLC_DEST="$FW_DIR/MobileVLCKit.framework"
+if [ ! -f "$VLC_DEST/MobileVLCKit" ]; then
+    echo "Fetching MobileVLCKit ${VLC_VERSION}..."
+    curl -fSL --retry 3 "$VLC_URL" -o "$TMP_DIR/MobileVLCKit.tar.xz"
+    VLC_SLICE=$(tar -tJf "$TMP_DIR/MobileVLCKit.tar.xz" | awk -F/ '/MobileVLCKit\.xcframework\/ios-arm64[^/]*\/MobileVLCKit\.framework\/Info\.plist$/ { sub("/Info.plist$", ""); print; exit }')
+    if [ -n "$VLC_SLICE" ]; then
+        tar -xJf "$TMP_DIR/MobileVLCKit.tar.xz" -C "$TMP_DIR" "$VLC_SLICE"
+        rm -rf "$VLC_DEST"
+        mv "$TMP_DIR/$VLC_SLICE" "$VLC_DEST"
+        # Thin universal binary to arm64 on macOS runners to keep the IPA smaller.
+        if command -v lipo >/dev/null 2>&1; then
+            lipo "$VLC_DEST/MobileVLCKit" -thin arm64 -output "$VLC_DEST/MobileVLCKit.arm64" && mv "$VLC_DEST/MobileVLCKit.arm64" "$VLC_DEST/MobileVLCKit"
+        fi
+        echo "Installed MobileVLCKit.framework (${VLC_VERSION})"
+    else
+        echo "Warning: Could not locate ios-arm64 MobileVLCKit.framework slice in archive." >&2
+    fi
+fi

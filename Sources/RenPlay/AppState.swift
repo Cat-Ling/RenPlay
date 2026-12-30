@@ -152,6 +152,7 @@ public final class AppState {
     public func refreshLibrary() {
         do {
             games = try libraryStore.syncWithDisk()
+            ThumbnailCache.shared.purgeOrphanedCaches(keepingGameIDs: Set(games.map(\.id)))
         } catch {
             showError(error.localizedDescription, title: "Library Error")
         }
@@ -248,6 +249,7 @@ public final class AppState {
         do {
             try libraryStore.deleteGame(game, deleteSaves: deleteSaves)
             games.removeAll { $0.id == game.id }
+            ArtworkLoader.shared.invalidate(forGameID: game.id)
         } catch {
             showError(error.localizedDescription, title: "Delete Failed")
         }
@@ -300,7 +302,7 @@ public final class AppState {
     public func setCustomArtwork(data: Data, kind: CustomArtworkKind, for game: GameEntry) {
         do {
             let updated = try libraryStore.setCustomArtwork(data: data, kind: kind, for: game)
-            ArtworkLoader.shared.invalidateAll()
+            ArtworkLoader.shared.invalidate(forGameID: game.id)
             if let idx = games.firstIndex(where: { $0.id == updated.id }) {
                 games[idx] = updated
             }
@@ -312,7 +314,7 @@ public final class AppState {
     public func clearCustomArtwork(kind: CustomArtworkKind, for game: GameEntry) {
         do {
             let updated = try libraryStore.clearCustomArtwork(kind: kind, for: game)
-            ArtworkLoader.shared.invalidateAll()
+            ArtworkLoader.shared.invalidate(forGameID: game.id)
             if let idx = games.firstIndex(where: { $0.id == updated.id }) {
                 games[idx] = updated
             }
