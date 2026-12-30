@@ -270,6 +270,89 @@ public final class RPAArchive: @unchecked Sendable {
         entries.keys.sorted()
     }
 
+    public func entryTotalSize(_ path: String) -> UInt64? {
+        guard let segments = entries[path] else { return nil }
+        var total: UInt64 = 0
+        for seg in segments {
+            let (sum, ovf) = total.addingReportingOverflow(seg.length)
+            total = ovf ? UInt64.max : sum
+        }
+        return total
+    }
+
+    public static func readRange(
+        segments: [RPAIndexEntry],
+        offset: UInt64,
+        count: Int,
+        readSlice: (UInt64, Int) throws -> Data
+    ) throws -> Data {
+        guard count > 0 else { return Data() }
+        let targetStart = offset
+        let (rawEnd, ovf) = offset.addingReportingOverflow(UInt64(count))
+        let targetEnd = ovf ? UInt64.max : rawEnd
+
+        var output = Data()
+        output.reserveCapacity(min(count, 256 * 1024))
+        var curVirtualOffset: UInt64 = 0
+
+        for seg in segments {
+            guard UInt64(seg.prefix.count) <= seg.length else {
+                throw RPAError.corruptIndex
+            }
+            let prefixLen = UInt64(seg.prefix.count)
+            if prefixLen > 0 {
+                let pStart = curVirtualOffset
+                let (pEndRaw, pOvf) = pStart.addingReportingOverflow(prefixLen)
+                let pEnd = pOvf ? UInt64.max : pEndRaw
+                let ovStart = max(pStart, targetStart)
+                let ovEnd = min(pEnd, targetEnd)
+                if ovEnd > ovStart {
+                    let sIdx = Int(ovStart - pStart)
+                    let eIdx = Int(ovEnd - pStart)
+                    output.append(seg.prefix.subdata(in: sIdx..<eIdx))
+                }
+                curVirtualOffset = pEnd
+            }
+
+            let bodyLen = seg.length - prefixLen
+            if bodyLen > 0 {
+                let bStart = curVirtualOffset
+                let (bEndRaw, bOvf) = bStart.addingReportingOverflow(bodyLen)
+                let bEnd = bOvf ? UInt64.max : bEndRaw
+                let ovStart = max(bStart, targetStart)
+                let ovEnd = min(bEnd, targetEnd)
+                if ovEnd > ovStart {
+                    let readOff = seg.offset + (ovStart - bStart)
+                    let want = Int(ovEnd - ovStart)
+                    let chunk = try readSlice(readOff, want)
+                    output.append(chunk)
+                    if chunk.count < want {
+                        break
+                    }
+                }
+                curVirtualOffset = bEnd
+            }
+
+            if curVirtualOffset >= targetEnd {
+                break
+            }
+        }
+        return output
+    }
+
+    public func readEntryRange(_ path: String, offset: UInt64, count: Int) throws -> Data {
+        guard let segments = entries[path] else {
+            throw RPAError.entryNotFound(path)
+        }
+        guard count > 0 else { return Data() }
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        return try Self.readRange(segments: segments, offset: offset, count: count) { sliceOffset, sliceCount in
+            try handle.seek(toOffset: sliceOffset)
+            return try handle.read(upToCount: sliceCount) ?? Data()
+        }
+    }
+
     public func readEntry(_ path: String) throws -> Data {
         guard let segments = entries[path] else {
             throw RPAError.entryNotFound(path)

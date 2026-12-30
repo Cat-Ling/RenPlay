@@ -1407,6 +1407,19 @@ public enum SMBClient {
 /// Prevents gallery thumbnail storms from opening dozens of parallel TCP connections
 /// or hanging repeatedly when the server is down or a shared drive is unmounted.
 public final class SMBPooledReader: @unchecked Sendable {
+    private struct BlockKey: Hashable {
+        let relPath: String
+        let blockOffset: UInt64
+    }
+
+    private struct BlockEntry {
+        let data: Data
+        var lastUsed: UInt64
+    }
+
+    private static let readAheadBlockSize: UInt64 = 512 * 1024
+    private static let maxCachedBlocks = 4
+
     public let source: SMBGameSource
     private let password: String
     private let offlineCooldown: TimeInterval
@@ -1414,11 +1427,13 @@ public final class SMBPooledReader: @unchecked Sendable {
     private var conn: OpaquePointer?
     private var offlineUntil: Date?
     private var lastOfflineReason: String?
+    private var blockCache: [BlockKey: BlockEntry] = [:]
+    private var blockTick: UInt64 = 0
 
     public init(
         source: SMBGameSource,
         password: String,
-        offlineCooldown: TimeInterval = 15
+        offlineCooldown: TimeInterval = 6
     ) {
         self.source = source
         self.password = password
@@ -1449,6 +1464,7 @@ public final class SMBPooledReader: @unchecked Sendable {
         lock.lock()
         let active = conn
         conn = nil
+        blockCache.removeAll()
         lock.unlock()
         if let active {
             csmb_disconnect(active)
@@ -1459,6 +1475,7 @@ public final class SMBPooledReader: @unchecked Sendable {
         lock.lock()
         let active = conn
         conn = nil
+        blockCache.removeAll()
         offlineUntil = Date().addingTimeInterval(offlineCooldown)
         lastOfflineReason = reason
         lock.unlock()
@@ -1471,40 +1488,173 @@ public final class SMBPooledReader: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        let activeConn = try acquireConnectionLocked()
         let base = SMBClient.normalizeRelativePath(source.remotePath)
         func fullSMBPath(_ gameRel: String) -> String {
             let clean = SMBClient.normalizeRelativePath(gameRel)
             return base.isEmpty ? clean : "\(base)/\(clean)"
         }
 
-        do {
-            switch entry.backing {
-            case .loose(let smbRelPath, let size):
-                return try SMBClient.readWholeFile(
-                    on: activeConn,
-                    relPath: fullSMBPath(smbRelPath),
-                    maxBytes: Int(min(size, 64 * 1024 * 1024))
-                )
-            case .rpa(let rpaRelPath, let segments):
-                let fullRPA = fullSMBPath(rpaRelPath)
-                var fileSize: UInt64 = 0
-                var isDir: Int32 = 0
-                var errBuf = [CChar](repeating: 0, count: 512)
-                let rc = fullRPA.withCString { cPath in
-                    csmb_conn_stat(activeConn, cPath, &fileSize, &isDir, &errBuf, errBuf.count)
+        for attempt in 0..<2 {
+            let activeConn = try acquireConnectionLocked()
+            do {
+                switch entry.backing {
+                case .loose(let smbRelPath, let size):
+                    return try SMBClient.readWholeFile(
+                        on: activeConn,
+                        relPath: fullSMBPath(smbRelPath),
+                        maxBytes: Int(min(size, 64 * 1024 * 1024))
+                    )
+                case .rpa(let rpaRelPath, let segments):
+                    let fullRPA = fullSMBPath(rpaRelPath)
+                    var fileSize: UInt64 = 0
+                    var isDir: Int32 = 0
+                    var errBuf = [CChar](repeating: 0, count: 512)
+                    let rc = fullRPA.withCString { cPath in
+                        csmb_conn_stat(activeConn, cPath, &fileSize, &isDir, &errBuf, errBuf.count)
+                    }
+                    if rc < 0 {
+                        throw SMBError.operationFailed(SMBClient.decodeError(errBuf, fallback: "Failed to stat remote RPA archive."))
+                    }
+                    return try RPAArchive.assembleEntry(segments: segments, fileSize: fileSize) { off, count in
+                        try readCachedSliceLocked(conn: activeConn, relPath: fullRPA, offset: off, count: count)
+                    }
                 }
-                if rc < 0 {
-                    throw SMBError.operationFailed(SMBClient.decodeError(errBuf, fallback: "Failed to stat remote RPA archive."))
+            } catch {
+                if attempt == 0 && isTransientError(error, conn: activeConn) {
+                    resetStaleConnectionLocked(activeConn)
+                    continue
                 }
-                return try RPAArchive.assembleEntry(segments: segments, fileSize: fileSize) { off, count in
-                    try SMBClient.preadSlice(on: activeConn, relPath: fullRPA, offset: off, count: count)
-                }
+                handleErrorLocked(error, conn: activeConn)
+                throw error
             }
-        } catch {
-            handleErrorLocked(error, conn: activeConn)
-            throw error
         }
+        throw SMBError.connectionFailed(lastOfflineReason ?? "SMB share is currently unavailable.")
+    }
+
+    public func readManifestEntryRange(_ entry: SMBIndexEntry, offset: UInt64, count: Int) throws -> Data {
+        guard count > 0, offset < entry.totalSize else {
+            return Data()
+        }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let base = SMBClient.normalizeRelativePath(source.remotePath)
+        func fullSMBPath(_ gameRel: String) -> String {
+            let clean = SMBClient.normalizeRelativePath(gameRel)
+            return base.isEmpty ? clean : "\(base)/\(clean)"
+        }
+
+        for attempt in 0..<2 {
+            let activeConn = try acquireConnectionLocked()
+            do {
+                switch entry.backing {
+                case .loose(let smbRelPath, let expectedSize):
+                    let remain = expectedSize > offset ? expectedSize - offset : 0
+                    let want = Int(min(UInt64(count), remain))
+                    guard want > 0 else { return Data() }
+                    return try readCachedSliceLocked(
+                        conn: activeConn,
+                        relPath: fullSMBPath(smbRelPath),
+                        offset: offset,
+                        count: want
+                    )
+                case .rpa(let rpaRelPath, let segments):
+                    let fullRPA = fullSMBPath(rpaRelPath)
+                    return try RPAArchive.readRange(segments: segments, offset: offset, count: count) { off, len in
+                        try readCachedSliceLocked(conn: activeConn, relPath: fullRPA, offset: off, count: len)
+                    }
+                }
+            } catch {
+                if attempt == 0 && isTransientError(error, conn: activeConn) {
+                    resetStaleConnectionLocked(activeConn)
+                    continue
+                }
+                handleErrorLocked(error, conn: activeConn)
+                throw error
+            }
+        }
+        throw SMBError.connectionFailed(lastOfflineReason ?? "SMB share is currently unavailable.")
+    }
+
+    private func readCachedSliceLocked(
+        conn activeConn: OpaquePointer,
+        relPath: String,
+        offset: UInt64,
+        count: Int
+    ) throws -> Data {
+        guard count > 0 else { return Data() }
+        let blockSize = Self.readAheadBlockSize
+        if UInt64(count) >= blockSize {
+            return try SMBClient.preadSlice(on: activeConn, relPath: relPath, offset: offset, count: count)
+        }
+
+        var output = Data()
+        output.reserveCapacity(count)
+        var curOffset = offset
+        var remaining = count
+
+        while remaining > 0 {
+            let blockOffset = (curOffset / blockSize) * blockSize
+            let key = BlockKey(relPath: relPath, blockOffset: blockOffset)
+            let blockData: Data
+            if var cached = blockCache[key] {
+                blockTick &+= 1
+                cached.lastUsed = blockTick
+                blockCache[key] = cached
+                blockData = cached.data
+            } else {
+                let fetched = try SMBClient.preadSlice(
+                    on: activeConn,
+                    relPath: relPath,
+                    offset: blockOffset,
+                    count: Int(blockSize)
+                )
+                if blockCache.count >= Self.maxCachedBlocks,
+                   let victim = blockCache.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key {
+                    blockCache.removeValue(forKey: victim)
+                }
+                blockTick &+= 1
+                blockCache[key] = BlockEntry(data: fetched, lastUsed: blockTick)
+                blockData = fetched
+            }
+
+            let inBlock = Int(curOffset - blockOffset)
+            guard inBlock < blockData.count else { break }
+            let avail = blockData.count - inBlock
+            let take = min(remaining, avail)
+            output.append(blockData.subdata(in: inBlock..<(inBlock + take)))
+            curOffset += UInt64(take)
+            remaining -= take
+            if UInt64(blockData.count) < blockSize {
+                break
+            }
+        }
+
+        return output
+    }
+
+    private func isTransientError(_ error: Error, conn activeConn: OpaquePointer) -> Bool {
+        let msg = error.localizedDescription.lowercased()
+        let isDefinitive = msg.contains("not found") || msg.contains("no such file")
+            || msg.contains("unmounted") || msg.contains("authentication")
+            || msg.contains("access denied") || msg.contains("permission")
+            || msg.contains("not a directory") || msg.contains("invalid")
+        if isDefinitive {
+            return false
+        }
+        if csmb_conn_is_broken(activeConn) != 0 {
+            return true
+        }
+        return msg.contains("timed out") || msg.contains("reset") || msg.contains("lost")
+            || msg.contains("broken") || msg.contains("pipe") || msg.contains("unreachable")
+    }
+
+    private func resetStaleConnectionLocked(_ activeConn: OpaquePointer) {
+        if conn == activeConn {
+            conn = nil
+        }
+        blockCache.removeAll()
+        csmb_disconnect(activeConn)
     }
 
     public func downloadManifestEntry(
@@ -1593,6 +1743,7 @@ public final class SMBPooledReader: @unchecked Sendable {
         }
         if let stale = conn {
             conn = nil
+            blockCache.removeAll()
             csmb_disconnect(stale)
         }
 
@@ -1637,6 +1788,7 @@ public final class SMBPooledReader: @unchecked Sendable {
             if conn == activeConn {
                 conn = nil
             }
+            blockCache.removeAll()
             csmb_disconnect(activeConn)
             offlineUntil = Date().addingTimeInterval(offlineCooldown)
             lastOfflineReason = error.localizedDescription

@@ -1368,6 +1368,72 @@ struct SMBStreamingTests {
         #expect(scrubbed.contains("/Users/<User>/Projects/Demo/game/script.rpy:12"))
     }
 
+    @Test("DiagnosticScrubber preserves words when SMB share/user tokens are short and handles /private paths")
+    func diagnosticScrubberShortSMBTokensAndPrivatePrefix() {
+        let smb = SMBGameSource(
+            serverID: UUID(),
+            host: "192.168.1.5",
+            port: 445,
+            share: "d",
+            remotePath: "RenPy/Game",
+            username: "al",
+            domain: "w",
+            isGuest: false
+        )
+        let raw = """
+        Foundation Loading dlopen already Wed Dec 30
+        App: /private/var/mobile/Containers/Data/Application/12345678-1234-1234-1234-1234567890AB/Library
+        URL: smb://al@192.168.1.5/d/RenPy/Game
+        Error: SMB share 'd' not found, user=al, domain=w
+        """
+        let scrubbed = DiagnosticScrubber.scrub(
+            raw,
+            containerRoot: "/var/mobile/Containers/Data/Application/12345678-1234-1234-1234-1234567890AB",
+            smbSource: smb
+        )
+
+        #expect(scrubbed.contains("Foundation Loading dlopen already Wed Dec 30"))
+        #expect(!scrubbed.contains("/private<AppContainer>"))
+        #expect(scrubbed.contains("App: <AppContainer>/Library"))
+        #expect(scrubbed.contains("smb://<SMBHost>/<SMBShare>/RenPy/Game"))
+        #expect(scrubbed.contains("SMB share '<SMBShare>' not found"))
+        #expect(scrubbed.contains("user=<SMBUser>"))
+        #expect(scrubbed.contains("domain=<SMBDomain>"))
+    }
+
+    @Test("RPAArchive.readRange reads prefix, body, cross-boundary, multi-segment, and clamped ranges")
+    func rpaArchiveReadRange() throws {
+        let seg1Prefix = Data("HDR".utf8)
+        let seg1Body = Data("0123456".utf8)
+        let seg2Prefix = Data("MID".utf8)
+        let seg2Body = Data("abcdef".utf8)
+        let backing = seg1Body + seg2Body // offsets 0..6 and 7..12
+        let full = seg1Prefix + seg1Body + seg2Prefix + seg2Body // "HDR0123456MIDabcdef" (19 bytes)
+        let segments = [
+            RPAIndexEntry(offset: 0, length: UInt64(seg1Prefix.count + seg1Body.count), prefix: seg1Prefix),
+            RPAIndexEntry(offset: UInt64(seg1Body.count), length: UInt64(seg2Prefix.count + seg2Body.count), prefix: seg2Prefix),
+        ]
+        let readSlice: (UInt64, Int) throws -> Data = { off, len in
+            let s = Int(off)
+            let e = min(backing.count, s + len)
+            return s < e ? backing.subdata(in: s..<e) : Data()
+        }
+
+        // Prefix only
+        #expect(try RPAArchive.readRange(segments: segments, offset: 0, count: 2, readSlice: readSlice) == Data("HD".utf8))
+        // Cross prefix -> body
+        #expect(try RPAArchive.readRange(segments: segments, offset: 2, count: 4, readSlice: readSlice) == Data("R012".utf8))
+        // Cross segment boundary
+        #expect(try RPAArchive.readRange(segments: segments, offset: 8, count: 7, readSlice: readSlice) == Data("56MIDab".utf8))
+        // Clamped past end
+        #expect(try RPAArchive.readRange(segments: segments, offset: 15, count: 20, readSlice: readSlice) == Data("cdef".utf8))
+        // Full range
+        #expect(try RPAArchive.readRange(segments: segments, offset: 0, count: full.count, readSlice: readSlice) == full)
+        // Zero / past EOF
+        #expect(try RPAArchive.readRange(segments: segments, offset: 0, count: 0, readSlice: readSlice).isEmpty)
+        #expect(try RPAArchive.readRange(segments: segments, offset: 100, count: 5, readSlice: readSlice).isEmpty)
+    }
+
     @Test("GalleryAssetClassifier separates Ren'Py UI chrome, logos, and extreme-aspect strips from artwork")
     func galleryAssetClassifierSeparatesUIAndArtwork() {
         #expect(GalleryAssetClassifier.classify(relativePath: "gui/button/choice_idle_background.png") == .uiElement)

@@ -48,6 +48,7 @@ struct AssetGalleryView: View {
     @State private var isAudioPlaying = false
     @State private var audioPlayer: AVAudioPlayer?
     @State private var vlcAudioPlayer: RenPlayVLCPlayer?
+    @State private var audioStreamSessionID = UUID()
     @State private var audioTempFile: URL?
     @State private var audioCurrentTime: TimeInterval = 0
     @State private var audioDuration: TimeInterval = 0
@@ -280,6 +281,7 @@ struct AssetGalleryView: View {
         }
         .onDisappear {
             stopAudio()
+            LocalMediaStreamServer.shared.releaseSession(audioStreamSessionID)
             smbReader?.close()
             let byPath = pendingDimensions.drainByPath(for: assets)
             let targetDir = gameDir
@@ -369,60 +371,82 @@ struct AssetGalleryView: View {
     }
 
     private var imageGrid: some View {
-        ScrollView {
-            LazyVGrid(columns: gridColumns, spacing: 2) {
-                ForEach(filtered) { item in
-                    Button {
-                        lightboxSession = LightboxSession(id: item.id, items: filtered, initialID: item.id)
-                    } label: {
-                        AssetThumbView(
-                            item: item,
-                            aspectFit: aspectFitGrid,
-                            showFilename: showFilenames,
-                            gameID: gameID,
-                            smbReader: smbReader,
-                            reloadToken: thumbReloadToken,
-                            onDimensionsDecoded: { width, height in
-                                pendingDimensions.record(id: item.id, width: width, height: height)
-                            },
-                            onSMBError: { msg in
-                                if smbOfflineMessage == nil {
-                                    smbOfflineMessage = msg
-                                }
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    Color.clear
+                        .frame(height: 0)
+                        .id("gallery-top")
+                    LazyVGrid(columns: gridColumns, spacing: 2) {
+                        ForEach(filtered) { item in
+                            Button {
+                                lightboxSession = LightboxSession(id: item.id, items: filtered, initialID: item.id)
+                            } label: {
+                                AssetThumbView(
+                                    item: item,
+                                    aspectFit: aspectFitGrid,
+                                    showFilename: showFilenames,
+                                    gameID: gameID,
+                                    smbReader: smbReader,
+                                    reloadToken: thumbReloadToken,
+                                    onDimensionsDecoded: { width, height in
+                                        pendingDimensions.record(id: item.id, width: width, height: height)
+                                    },
+                                    onSMBError: { msg in
+                                        if smbOfflineMessage == nil {
+                                            smbOfflineMessage = msg
+                                        }
+                                    }
+                                )
                             }
-                        )
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
+                    .padding(.vertical, 2)
                 }
             }
-            .padding(.vertical, 2)
+            .id("grid-image-\(selectedFolder)-\(hideUIAssets)")
+            .onChange(of: searchText) {
+                proxy.scrollTo("gallery-top", anchor: .top)
+            }
+            .refreshable {
+                await scanAssets(forceRefresh: true)
+            }
+            .background(Color(.systemBackground))
         }
-        .refreshable {
-            await scanAssets(forceRefresh: true)
-        }
-        .background(Color(.systemBackground))
     }
 
     private var videoGrid: some View {
-        ScrollView {
-            LazyVGrid(columns: videoGridColumns, spacing: 8) {
-                ForEach(filtered) { item in
-                    Button {
-                        stopAudio()
-                        videoSession = VideoPlayerSession(id: item.id, items: filtered, initialID: item.id)
-                    } label: {
-                        VideoThumbView(item: item)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    Color.clear
+                        .frame(height: 0)
+                        .id("gallery-top")
+                    LazyVGrid(columns: videoGridColumns, spacing: 8) {
+                        ForEach(filtered) { item in
+                            Button {
+                                stopAudio()
+                                videoSession = VideoPlayerSession(id: item.id, items: filtered, initialID: item.id)
+                            } label: {
+                                VideoThumbView(item: item, gameID: gameID)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .id("grid-video-\(selectedFolder)")
+            .onChange(of: searchText) {
+                proxy.scrollTo("gallery-top", anchor: .top)
+            }
+            .refreshable {
+                await scanAssets(forceRefresh: true)
+            }
+            .background(Color(.systemBackground))
         }
-        .refreshable {
-            await scanAssets(forceRefresh: true)
-        }
-        .background(Color(.systemBackground))
     }
 
     private var audioList: some View {
@@ -450,35 +474,43 @@ struct AssetGalleryView: View {
                 .background(Color.orange.opacity(0.14))
                 .overlay(alignment: .bottom) { Divider() }
             }
-            List(filtered) { item in
-            let isCurrent = playingAudioID == item.id
-            Button {
-                toggleAudio(item)
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: (isCurrent && isAudioPlaying) ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(.tint)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.displayName)
-                            .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Text(item.relativePath)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+            ScrollViewReader { proxy in
+                List(filtered) { item in
+                    let isCurrent = playingAudioID == item.id
+                    Button {
+                        toggleAudio(item)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: (isCurrent && isAudioPlaying) ? "pause.circle.fill" : "play.circle.fill")
+                                .font(.title2)
+                                .foregroundStyle(.tint)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.displayName)
+                                    .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(item.relativePath)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                        }
+                        .contentShape(.rect)
                     }
-                    Spacer()
+                    .buttonStyle(.plain)
                 }
-                .contentShape(.rect)
+                .listStyle(.plain)
+                .id("list-audio-\(selectedFolder)")
+                .onChange(of: searchText) {
+                    if let firstID = filtered.first?.id {
+                        proxy.scrollTo(firstID, anchor: .top)
+                    }
+                }
+                .refreshable {
+                    await scanAssets(forceRefresh: true)
+                }
             }
-            .buttonStyle(.plain)
-        }
-        .listStyle(.plain)
-        .refreshable {
-            await scanAssets(forceRefresh: true)
-        }
         }
     }
 
@@ -610,13 +642,23 @@ struct AssetGalleryView: View {
 
     private func playTrackWithVLC(_ item: AssetItem) async {
         let reader = smbReader
+        let sessionID = audioStreamSessionID
+        LocalMediaStreamServer.shared.releaseSession(sessionID)
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("renplay-gallery-audio", isDirectory: true)
         do {
-            let result = try await Task.detached(priority: .userInitiated) {
-                try item.materializeToLocalURL(tempDir: tempDir, smbReader: reader)
-            }.value
-            if result.isTemporary {
-                audioTempFile = result.url
+            let playbackURL: URL
+            if let stream = await Task.detached(priority: .userInitiated, operation: {
+                LocalMediaStreamServer.shared.streamURL(for: item, sessionID: sessionID)
+            }).value {
+                playbackURL = stream.url
+            } else {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try item.materializeToLocalURL(tempDir: tempDir, smbReader: reader)
+                }.value
+                if result.isTemporary {
+                    audioTempFile = result.url
+                }
+                playbackURL = result.url
             }
             guard let vlc = RenPlayVLCPlayer(drawable: nil) else {
                 audioErrorMessage = "MobileVLCKit runtime is unavailable."
@@ -653,7 +695,7 @@ struct AssetGalleryView: View {
             audioDuration = 0
             playingAudioID = item.id
             isAudioPlaying = true
-            vlc.loadFileURL(result.url)
+            vlc.loadURL(playbackURL)
             vlc.play()
         } catch {
             audioErrorMessage = reader?.currentOfflineMessage
@@ -696,6 +738,7 @@ struct AssetGalleryView: View {
         audioPlayer = nil
         vlcAudioPlayer?.stop()
         vlcAudioPlayer = nil
+        LocalMediaStreamServer.shared.releaseSession(audioStreamSessionID)
         if let audioTempFile {
             try? FileManager.default.removeItem(at: audioTempFile)
             self.audioTempFile = nil

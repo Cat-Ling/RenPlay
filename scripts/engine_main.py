@@ -73,6 +73,11 @@ def path_to_gamedir(basedir, name):
 
 
 def path_to_common(renpy_base):
+    try:
+        import renpy
+        _install_renplay_runtime_hooks(renpy)
+    except Exception as exc:
+        print("RenPlay: early runtime hook install failed: %r" % (exc,))
     common = os.path.join(renpy_base, "renpy", "common")
     if os.path.isdir(common):
         return common
@@ -550,68 +555,135 @@ def _compat_wrap(owner, name, make_wrapper):
         setattr(owner, name, wrapper)
 
 
+_COMPAT_PATCHES_INSTALLED = False
+
+
 def _install_renplay_compat_patches(renpy_mod):
+    global _COMPAT_PATCHES_INSTALLED
+    if _COMPAT_PATCHES_INSTALLED:
+        return
     if os.environ.get("RENPY_COMPAT_PATCHES") != "1" or os.environ.get("RENPY_SAFE_MODE") == "1":
         return
+    _COMPAT_PATCHES_INSTALLED = True
 
-    font = renpy_mod.text.font
-    lexer = renpy_mod.lexer
-    loadsave = renpy_mod.loadsave
-    parser = renpy_mod.parser
+    try:
+        loadsave = renpy_mod.loadsave
+        compat_mod = getattr(renpy_mod, "compat", None)
+        compat_pickle = getattr(compat_mod, "pickle", None)
+        if compat_pickle is not None:
+            if not hasattr(loadsave, "pickle"):
+                loadsave.pickle = compat_pickle
+            if not hasattr(loadsave, "dumps") and hasattr(compat_pickle, "dumps"):
+                loadsave.dumps = compat_pickle.dumps
+    except Exception:
+        pass
 
-    if not hasattr(loadsave, "pickle"):
-        loadsave.pickle = renpy_mod.compat.pickle
-    if not hasattr(loadsave, "dumps"):
-        loadsave.dumps = renpy_mod.compat.pickle.dumps
+    try:
+        def ignore_tooltip_errors(original):
+            def get_tooltip(action):
+                try:
+                    return original(action)
+                except Exception:
+                    return None
+            return get_tooltip
 
-    def ignore_tooltip_errors(original):
-        def get_tooltip(action):
+        _compat_wrap(renpy_mod.display.behavior, "get_tooltip", ignore_tooltip_errors)
+    except Exception:
+        pass
+
+    try:
+        font = renpy_mod.text.font
+
+        def replace_missing_font(original):
+            def load_face(fn, *args, **kwargs):
+                try:
+                    return original(fn, *args, **kwargs)
+                except Exception:
+                    if not isinstance(fn, _COMPAT_STR_TYPES):
+                        raise
+                    name = fn.split("@", 1)[-1]
+                    if name == _FALLBACK_FONT:
+                        raise
+                    try:
+                        has_font = renpy_mod.loader.loadable(name, directory="fonts")
+                    except TypeError:
+                        has_font = renpy_mod.loader.loadable(name)
+                    if has_font:
+                        raise
+                print("RenPlay: font %r not found, using %s" % (fn, _FALLBACK_FONT))
+                face = original(_FALLBACK_FONT, *args, **kwargs)
+                if hasattr(font, "face_cache"):
+                    cache_key = (fn,) + args if args else fn
+                    font.face_cache[cache_key] = face
+                return face
+            return load_face
+
+        _compat_wrap(font, "load_face", replace_missing_font)
+    except Exception:
+        pass
+
+    try:
+        def allow_indented_start(original):
+            def group_logical_lines(lines):
+                if lines and lines[0][2].startswith(" "):
+                    indent = min(len(text) - len(text.lstrip(" ")) for _, _, text in lines)
+                    if indent > 0:
+                        lines = [(filename, number, text[indent:]) for filename, number, text in lines]
+                return original(lines)
+            return group_logical_lines
+
+        # parser imports group_logical_lines by name; older Ren'Py (<8.x) may lack lexer module.
+        if hasattr(renpy_mod, "parser") and hasattr(renpy_mod.parser, "group_logical_lines"):
+            _compat_wrap(renpy_mod.parser, "group_logical_lines", allow_indented_start)
+        lexer_mod = getattr(renpy_mod, "lexer", None)
+        if lexer_mod is not None and hasattr(lexer_mod, "group_logical_lines"):
+            _compat_wrap(lexer_mod, "group_logical_lines", allow_indented_start)
+    except Exception:
+        pass
+
+
+_SET_ICON_HOOK_INSTALLED = False
+
+
+def _install_renplay_safe_set_icon(renpy_mod):
+    global _SET_ICON_HOOK_INSTALLED
+    if _SET_ICON_HOOK_INSTALLED:
+        return
+    try:
+        iface_cls = renpy_mod.display.core.Interface
+    except Exception:
+        return
+    if not hasattr(iface_cls, "set_icon"):
+        return
+    _SET_ICON_HOOK_INSTALLED = True
+
+    def _safe_set_icon(original):
+        def set_icon(self, *args, **kwargs):
             try:
-                return original(action)
-            except Exception:
+                return original(self, *args, **kwargs)
+            except (IOError, OSError) as exc:
+                print("RenPlay: ignoring missing window icon: %s" % (exc,))
                 return None
-        return get_tooltip
+        return set_icon
 
-    def replace_missing_font(original):
-        def load_face(fn, shaper):
-            try:
-                return original(fn, shaper)
-            except Exception:
-                if not isinstance(fn, _COMPAT_STR_TYPES):
-                    raise
-                name = fn.split("@", 1)[-1]
-                if name == _FALLBACK_FONT or renpy_mod.loader.loadable(name, directory="fonts"):
-                    raise
-            print("RenPlay: font %r not found, using %s" % (fn, _FALLBACK_FONT))
-            face = font.face_cache[fn, shaper] = original(_FALLBACK_FONT, shaper)
-            return face
-        return load_face
+    _compat_wrap(iface_cls, "set_icon", _safe_set_icon)
 
-    def allow_indented_start(original):
-        def group_logical_lines(lines):
-            if lines and lines[0][2].startswith(" "):
-                indent = min(len(text) - len(text.lstrip(" ")) for _, _, text in lines)
-                if indent > 0:
-                    lines = [(filename, number, text[indent:]) for filename, number, text in lines]
-            return original(lines)
-        return group_logical_lines
 
-    _compat_wrap(renpy_mod.display.behavior, "get_tooltip", ignore_tooltip_errors)
-    _compat_wrap(font, "load_face", replace_missing_font)
-    # parser imports group_logical_lines by name, so wrap both modules.
-    _compat_wrap(lexer, "group_logical_lines", allow_indented_start)
-    _compat_wrap(parser, "group_logical_lines", allow_indented_start)
+def _install_renplay_runtime_hooks(renpy_mod):
+    _install_renplay_smb_loader(renpy_mod)
+    _install_renplay_savetoken_hooks(renpy_mod)
+    if os.environ.get("RENPY_SAFE_MODE") != "1":
+        _install_renplay_safe_set_icon(renpy_mod)
+    try:
+        _install_renplay_compat_patches(renpy_mod)
+    except Exception as exc:
+        print("RenPlay: compatibility patches unavailable: %r" % (exc,))
 
 
 def predefined_searchpath(commondir):
     import renpy
 
-    _install_renplay_smb_loader(renpy)
-    _install_renplay_savetoken_hooks(renpy)
-    try:
-        _install_renplay_compat_patches(renpy)
-    except Exception as exc:
-        print("RenPlay: compatibility patches unavailable: %r" % (exc,))
+    _install_renplay_runtime_hooks(renpy)
 
     searchpath = [renpy.config.gamedir]
     if "RENPY_SEARCHPATH" in os.environ:

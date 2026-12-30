@@ -178,6 +178,8 @@ int renplay_vlc_is_available(void);
 void *renplay_vlc_create(void *drawableView);
 void renplay_vlc_set_callbacks(void *handle, void *context, renplay_vlc_state_cb stateCb, renplay_vlc_time_cb timeCb);
 void renplay_vlc_load_file(void *handle, const char *filePath);
+void renplay_vlc_load_url(void *handle, const char *urlString);
+void renplay_vlc_set_drawable(void *handle, void *drawableView);
 void renplay_vlc_play(void *handle);
 void renplay_vlc_pause(void *handle);
 void renplay_vlc_stop(void *handle);

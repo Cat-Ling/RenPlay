@@ -292,11 +292,19 @@ public enum DiagnosticScrubber {
         smbSource: SMBGameSource? = nil
     ) -> String {
         var result = text
-        if let bundlePath, !bundlePath.isEmpty {
-            result = result.replacingOccurrences(of: bundlePath, with: "<AppBundle>")
-        }
-        if let containerRoot, !containerRoot.isEmpty {
-            result = result.replacingOccurrences(of: containerRoot, with: "<AppContainer>")
+        for (rawPath, placeholder) in [(bundlePath, "<AppBundle>"), (containerRoot, "<AppContainer>")] {
+            guard let path = rawPath, !path.isEmpty else { continue }
+            var variants: [String] = []
+            if path.hasPrefix("/private/") {
+                variants.append(path)
+                variants.append(String(path.dropFirst("/private".count)))
+            } else {
+                variants.append("/private" + path)
+                variants.append(path)
+            }
+            for variant in variants {
+                result = result.replacingOccurrences(of: variant, with: placeholder)
+            }
         }
         let patternReplacements: [(String, String)] = [
             (#"(?:/private)?/var/mobile/Containers/(?:Data|Bundle)/Application/[0-9A-Fa-f-]{36}"#, "<AppContainer>"),
@@ -309,19 +317,28 @@ public enum DiagnosticScrubber {
             result = result.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
         }
         if let smbSource {
-            if !smbSource.host.isEmpty {
-                result = result.replacingOccurrences(of: smbSource.host, with: "<SMBHost>")
-            }
-            if !smbSource.share.isEmpty {
-                result = result.replacingOccurrences(of: smbSource.share, with: "<SMBShare>")
-            }
-            if !smbSource.username.isEmpty {
-                result = result.replacingOccurrences(of: smbSource.username, with: "<SMBUser>")
-            }
-            if !smbSource.domain.isEmpty {
-                result = result.replacingOccurrences(of: smbSource.domain, with: "<SMBDomain>")
-            }
+            result = redactToken(smbSource.host, placeholder: "<SMBHost>", in: result)
+            result = redactToken(smbSource.share, placeholder: "<SMBShare>", in: result)
+            result = redactToken(smbSource.username, placeholder: "<SMBUser>", in: result)
+            result = redactToken(smbSource.domain, placeholder: "<SMBDomain>", in: result)
         }
         return result
+    }
+
+    private static func redactToken(_ rawValue: String, placeholder: String, in text: String) -> String {
+        let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return text }
+        let escaped = NSRegularExpression.escapedPattern(for: value)
+        let isUnambiguousHost = placeholder == "<SMBHost>" && (value.contains(".") || value.contains(":"))
+
+        if value.count >= 4 || isUnambiguousHost {
+            let pattern = "(?<![A-Za-z0-9_])\(escaped)(?![A-Za-z0-9_])"
+            return text.replacingOccurrences(of: pattern, with: placeholder, options: .regularExpression)
+        }
+
+        // For short values (e.g. share "d" or user "al"), only redact in explicit SMB/key-value contexts
+        // so normal English words in logs (Foundation, Loading, dlopen, Wed) are never corrupted.
+        let contextualPattern = "(?i)((?:\\b(?:share|user|username|domain|host)\\s*[:=]\\s*|\\bSMB\\s+share\\s+|//<SMBHost>/|smb://[^/\\s\"']+/)['\"]?)\(escaped)(?=$|[\\s,;/\\'\"\\)\\]])"
+        return text.replacingOccurrences(of: contextualPattern, with: "$1\(placeholder)", options: .regularExpression)
     }
 }

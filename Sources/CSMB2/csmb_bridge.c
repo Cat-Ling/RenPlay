@@ -29,8 +29,8 @@
 #define CSMB_BLOCK_SIZE (512u * 1024u)
 #define CSMB_BLOCK_CACHE_SLOTS 64u
 #define CSMB_SMALL_CACHE_THRESHOLD (1024u * 1024u)
-#define CSMB_TIMEOUT_SEC 6
-#define CSMB_MOUNT_RECONNECT_COOLDOWN_SEC 5
+#define CSMB_TIMEOUT_SEC 15
+#define CSMB_MOUNT_RECONNECT_COOLDOWN_SEC 3
 
 static pthread_once_t g_sigpipe_once = PTHREAD_ONCE_INIT;
 
@@ -714,8 +714,10 @@ static ssize_t csmb_pread_loop(
     size_t length
 ) {
     uint32_t max_chunk = smb2_get_max_read_size(smb2);
-    if (max_chunk == 0 || max_chunk > (1024u * 1024u)) {
+    if (max_chunk == 0) {
         max_chunk = 65536u;
+    } else if (max_chunk > (1024u * 1024u)) {
+        max_chunk = 1024u * 1024u;
     }
     size_t total = 0;
     while (total < length) {
@@ -1143,7 +1145,7 @@ static ssize_t csmb_mount_raw_pread_locked(
     uint8_t *dst,
     size_t length
 ) {
-    for (int attempt = 0; attempt < 2; attempt++) {
+    for (int attempt = 0; attempt < 3; attempt++) {
         int err = 0;
         struct smb2fh *fh = csmb_mount_acquire_fh_locked(share_rel_path, &err);
         if (!fh) {
@@ -1157,7 +1159,7 @@ static ssize_t csmb_mount_raw_pread_locked(
             g_mount.transport_broken = 1;
         }
         csmb_mount_invalidate_fh_locked(share_rel_path);
-        if (attempt == 0 && csmb_mount_reconnect_locked(NULL, 0, 1) < 0) {
+        if (attempt < 2 && csmb_mount_reconnect_locked(NULL, 0, attempt > 0) < 0) {
             return got;
         }
     }

@@ -27,7 +27,7 @@ final class RenPlayVLCPlayer {
     var onStateChanged: ((RenPlayVLCState, String?) -> Void)?
     var onTimeChanged: ((Double, Double) -> Void)?
 
-    static func isAvailable() -> Bool {
+    nonisolated static func isAvailable() -> Bool {
         renplay_vlc_is_available() != 0
     }
 
@@ -97,6 +97,24 @@ final class RenPlayVLCPlayer {
         }
     }
 
+    func loadURL(_ url: URL) {
+        guard let h = handle else { return }
+        let str = url.isFileURL ? url.path : url.absoluteString
+        str.withCString { cStr in
+            if url.isFileURL {
+                renplay_vlc_load_file(h, cStr)
+            } else {
+                renplay_vlc_load_url(h, cStr)
+            }
+        }
+    }
+
+    func setDrawable(_ drawable: UIView?) {
+        guard let h = handle else { return }
+        let rawDrawable = drawable.map { Unmanaged.passUnretained($0).toOpaque() }
+        renplay_vlc_set_drawable(h, rawDrawable)
+    }
+
     func play() {
         if let h = handle { renplay_vlc_play(h) }
     }
@@ -137,7 +155,8 @@ final class RenPlayVLCPlayer {
         return await withCheckedContinuation { continuation in
             let box = Box(continuation)
             let raw = Unmanaged.passRetained(box).toOpaque()
-            url.path.withCString { cPath in
+            let target = url.isFileURL ? url.path : url.absoluteString
+            target.withCString { cPath in
                 renplay_vlc_generate_thumbnail(cPath, maxPixelSize, raw) { context, bytes, len, duration, width, height in
                     guard let context else { return }
                     let held = Unmanaged<Box>.fromOpaque(context).takeRetainedValue()
@@ -394,7 +413,22 @@ final class VideoThumbnailCache: @unchecked Sendable {
 
     static func generate(for url: URL, isNative: Bool) async -> CachedVideoThumb? {
         if isNative {
-            return await generateNative(for: url)
+            let native = await generateNative(for: url)
+            if native?.image != nil || !RenPlayVLCPlayer.isAvailable() {
+                return native
+            }
+            if let vlc = await RenPlayVLCPlayer.generateThumbnail(for: url, maxPixelSize: 420) {
+                if vlc.durationSeconds <= 0, let dur = native?.durationSeconds, dur > 0 {
+                    return CachedVideoThumb(
+                        image: vlc.image,
+                        durationSeconds: dur,
+                        pixelWidth: vlc.pixelWidth,
+                        pixelHeight: vlc.pixelHeight
+                    )
+                }
+                return vlc
+            }
+            return native
         }
         return await RenPlayVLCPlayer.generateThumbnail(for: url, maxPixelSize: 420)
     }
@@ -1044,55 +1078,123 @@ actor GalleryThumbnailLoader {
 
 actor VideoThumbnailLoader {
     static let shared = VideoThumbnailLoader()
-    private let maxConcurrent = 2
-    private var active = 0
-    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+    private let maxLocalConcurrent = 2
+    private let maxSMBConcurrent = 1
+    private var activeLocal = 0
+    private var activeSMB = 0
+    private var localWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+    private var smbWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
 
-    func load(for item: AssetItem, url: URL) async -> CachedVideoThumb? {
+    func load(for item: AssetItem, gameID: UUID? = nil) async -> CachedVideoThumb? {
         if let hit = VideoThumbnailCache.shared.entry(forKey: item.id) {
             return hit
         }
-        guard !Task.isCancelled else { return nil }
-        let acquired = await acquire()
-        guard acquired else { return nil }
-        defer { release() }
+        let diskKey = "vthumb|\(item.id)"
+        if let diskHit = ThumbnailCache.shared.loadFromDisk(forKey: diskKey, gameID: gameID) {
+            let wrapped = CachedVideoThumb(
+                image: diskHit.image,
+                durationSeconds: 0,
+                pixelWidth: diskHit.pixelWidth,
+                pixelHeight: diskHit.pixelHeight
+            )
+            VideoThumbnailCache.shared.setEntry(wrapped, forKey: item.id)
+            return wrapped
+        }
         guard !Task.isCancelled else { return nil }
 
-        let generated = await VideoThumbnailCache.generate(for: url, isNative: item.isNativelyPlayableVideo)
+        let isSMB: Bool
+        if case .smb = item.source { isSMB = true } else { isSMB = false }
+        let acquired = await acquire(isSMB: isSMB)
+        guard acquired else { return nil }
+        defer { release(isSMB: isSMB) }
+        guard !Task.isCancelled else { return nil }
+
+        let thumbSessionID = UUID()
+        guard let stream = LocalMediaStreamServer.shared.streamURL(for: item, sessionID: thumbSessionID) else {
+            return nil
+        }
+        defer {
+            if stream.isProxied {
+                LocalMediaStreamServer.shared.releaseSession(thumbSessionID)
+            }
+        }
+
+        let generated = await VideoThumbnailCache.generate(
+            for: stream.url,
+            isNative: item.isNativelyPlayableVideo
+        )
         if let generated {
             VideoThumbnailCache.shared.setEntry(generated, forKey: item.id)
+            if let img = generated.image {
+                ThumbnailCache.shared.setEntry(
+                    CachedThumbnail(
+                        image: img,
+                        pixelWidth: generated.pixelWidth,
+                        pixelHeight: generated.pixelHeight
+                    ),
+                    forKey: diskKey,
+                    gameID: gameID
+                )
+            }
         }
         return generated
     }
 
-    private func acquire() async -> Bool {
-        if active < maxConcurrent {
-            active += 1
-            return true
+    private func acquire(isSMB: Bool) async -> Bool {
+        if isSMB {
+            if activeSMB < maxSMBConcurrent {
+                activeSMB += 1
+                return true
+            }
+        } else {
+            if activeLocal < maxLocalConcurrent {
+                activeLocal += 1
+                return true
+            }
         }
         let id = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
-                waiters.append((id, cont))
+                if isSMB {
+                    smbWaiters.append((id, cont))
+                } else {
+                    localWaiters.append((id, cont))
+                }
             }
         } onCancel: {
-            Task { await self.cancelWaiter(id: id) }
+            Task { await self.cancelWaiter(id: id, isSMB: isSMB) }
         }
     }
 
-    private func cancelWaiter(id: UUID) {
-        if let idx = waiters.firstIndex(where: { $0.id == id }) {
-            let w = waiters.remove(at: idx)
-            w.continuation.resume(returning: false)
-        }
-    }
-
-    private func release() {
-        if !waiters.isEmpty {
-            let next = waiters.removeFirst()
-            next.continuation.resume(returning: true)
+    private func cancelWaiter(id: UUID, isSMB: Bool) {
+        if isSMB {
+            if let idx = smbWaiters.firstIndex(where: { $0.id == id }) {
+                let w = smbWaiters.remove(at: idx)
+                w.continuation.resume(returning: false)
+            }
         } else {
-            active = max(0, active - 1)
+            if let idx = localWaiters.firstIndex(where: { $0.id == id }) {
+                let w = localWaiters.remove(at: idx)
+                w.continuation.resume(returning: false)
+            }
+        }
+    }
+
+    private func release(isSMB: Bool) {
+        if isSMB {
+            if !smbWaiters.isEmpty {
+                let next = smbWaiters.removeFirst()
+                next.continuation.resume(returning: true)
+            } else {
+                activeSMB = max(0, activeSMB - 1)
+            }
+        } else {
+            if !localWaiters.isEmpty {
+                let next = localWaiters.removeFirst()
+                next.continuation.resume(returning: true)
+            } else {
+                activeLocal = max(0, activeLocal - 1)
+            }
         }
     }
 }

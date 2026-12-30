@@ -11,6 +11,7 @@ import UIKit
 
 struct VideoThumbView: View {
     let item: AssetItem
+    var gameID: UUID? = nil
     @State private var cached: CachedVideoThumb?
 
     private var sourceTag: String? {
@@ -100,14 +101,12 @@ struct VideoThumbView: View {
         .clipShape(.rect(cornerRadius: 8))
         .contentShape(.rect)
         .task(id: item.id) {
-            // Only probe loose local videos; never eagerly extract RPA or download SMB videos for grid thumbnails.
-            guard case .loose(let url) = item.source else { return }
             guard item.isNativelyPlayableVideo || RenPlayVLCPlayer.isAvailable() else { return }
             if let hit = VideoThumbnailCache.shared.entry(forKey: item.id) {
                 cached = hit
                 return
             }
-            let generated = await VideoThumbnailLoader.shared.load(for: item, url: url)
+            let generated = await VideoThumbnailLoader.shared.load(for: item, gameID: gameID)
             guard !Task.isCancelled, let generated else { return }
             cached = generated
         }
@@ -135,8 +134,11 @@ struct FullscreenVideoPlayerView: View {
     @State private var showVLCControls = true
     @State private var isScrubbingVLC = false
     @State private var vlcScrubSeconds: Double = 0
+    @State private var currentPlaybackURL: URL?
     @State private var localVideoURL: URL?
     @State private var tempFileToDelete: URL?
+    @State private var streamSessionID = UUID()
+    @State private var loadGeneration = 0
     @State private var isPreparing = false
     @State private var prepProgress: Double = 0
     @State private var prepStatus: String = ""
@@ -247,6 +249,7 @@ struct FullscreenVideoPlayerView: View {
         }
         .onDisappear {
             teardownPlayers()
+            LocalMediaStreamServer.shared.releaseSession(streamSessionID)
             cleanupTempFile()
             try? FileManager.default.removeItem(at: tempDir)
         }
@@ -493,23 +496,66 @@ struct FullscreenVideoPlayerView: View {
     }
 
     private func loadCurrentVideo() async {
-        teardownPlayers()
+        loadGeneration += 1
+        let gen = loadGeneration
         cleanupTempFile()
+        currentPlaybackURL = nil
         playbackError = nil
         videoMeta = nil
         prepProgress = 0
         prepStatus = ""
         triedVLCFallback = false
-        backend = .none
 
-        guard let item = currentItem else { return }
+        guard let item = currentItem else {
+            teardownPlayers()
+            backend = .none
+            return
+        }
+
         let canUseVLC = RenPlayVLCPlayer.isAvailable()
         if !item.isNativelyPlayableVideo && !canUseVLC {
+            teardownPlayers()
+            LocalMediaStreamServer.shared.releaseSession(streamSessionID)
             isPreparing = false
             backend = .externalFallback
             return
         }
 
+        let targetBackend: Backend = item.isNativelyPlayableVideo ? .avPlayer : .vlc
+        if targetBackend == .vlc && backend == .vlc {
+            // Keep VLCVideoSurfaceView mounted across cycling so the drawable never goes stale.
+            teardownAVPlayer()
+            vlcController.stop()
+        } else {
+            teardownPlayers()
+            backend = .none
+        }
+
+        let sessionID = streamSessionID
+        LocalMediaStreamServer.shared.releaseSession(sessionID)
+
+        let streamResult = await Task.detached(priority: .userInitiated) {
+            LocalMediaStreamServer.shared.streamURL(for: item, sessionID: sessionID)
+        }.value
+
+        guard !Task.isCancelled, gen == loadGeneration else { return }
+
+        let fileBytes = Int(item.estimatedByteCount ?? 0)
+        if let streamResult {
+            currentPlaybackURL = streamResult.url
+            if !streamResult.isProxied {
+                localVideoURL = streamResult.url
+            }
+            isPreparing = false
+            if targetBackend == .avPlayer {
+                await startAVPlayer(url: streamResult.url, item: item, fileBytes: fileBytes, generation: gen)
+            } else {
+                startVLCPlayer(url: streamResult.url, fileBytes: fileBytes)
+            }
+            return
+        }
+
+        // Fallback: materialize locally if HTTP range proxy could not be opened.
         isPreparing = true
         prepStatus = "Preparing \(item.displayName)..."
         let targetDir = tempDir
@@ -523,53 +569,41 @@ struct FullscreenVideoPlayerView: View {
                     }
                 }
             }.value
-            guard !Task.isCancelled else {
+            guard !Task.isCancelled, gen == loadGeneration else {
                 if result.isTemporary {
                     try? FileManager.default.removeItem(at: result.url)
                 }
                 return
             }
 
+            currentPlaybackURL = result.url
             localVideoURL = result.url
             if result.isTemporary {
                 tempFileToDelete = result.url
             }
 
-            let fileBytes = (try? result.url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
-                ?? Int(item.estimatedByteCount ?? 0)
-
-            if item.isNativelyPlayableVideo {
-                await startAVPlayer(url: result.url, item: item, fileBytes: fileBytes)
+            let resolvedBytes = (try? result.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? fileBytes
+            isPreparing = false
+            if targetBackend == .avPlayer {
+                await startAVPlayer(url: result.url, item: item, fileBytes: resolvedBytes, generation: gen)
             } else {
-                startVLCPlayer(url: result.url, fileBytes: fileBytes)
+                startVLCPlayer(url: result.url, fileBytes: resolvedBytes)
             }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, gen == loadGeneration else { return }
             isPreparing = false
             playbackError = error.localizedDescription
             backend = .externalFallback
         }
     }
 
-    private func startAVPlayer(url: URL, item: AssetItem, fileBytes: Int) async {
+    private func startAVPlayer(url: URL, item: AssetItem, fileBytes: Int, generation: Int) async {
         let asset = AVURLAsset(url: url)
-        let dur = (try? await asset.load(.duration)).map { CMTimeGetSeconds($0) } ?? 0
-        var pixelW = 0
-        var pixelH = 0
-        if let track = (try? await asset.loadTracks(withMediaType: .video))?.first,
-           let nat = try? await track.load(.naturalSize),
-           let tf = try? await track.load(.preferredTransform) {
-            let sz = nat.applying(tf)
-            pixelW = Int(abs(sz.width).rounded())
-            pixelH = Int(abs(sz.height).rounded())
-        }
-        guard !Task.isCancelled else { return }
-
         videoMeta = DecodedImageMeta(
-            pixelWidth: pixelW,
-            pixelHeight: pixelH,
+            pixelWidth: 0,
+            pixelHeight: 0,
             byteCount: fileBytes,
-            durationSeconds: (dur.isFinite && dur > 0) ? dur : nil
+            durationSeconds: nil
         )
 
         let playerItem = AVPlayerItem(asset: asset)
@@ -580,10 +614,12 @@ struct FullscreenVideoPlayerView: View {
             if obsItem.status == .failed {
                 let msg = obsItem.error?.localizedDescription ?? "iOS could not decode this video stream."
                 Task { @MainActor in
-                    if !self.triedVLCFallback && RenPlayVLCPlayer.isAvailable(), let localURL = self.localVideoURL {
+                    guard generation == self.loadGeneration else { return }
+                    if !self.triedVLCFallback && RenPlayVLCPlayer.isAvailable(),
+                       let fallbackURL = self.currentPlaybackURL ?? self.localVideoURL {
                         self.triedVLCFallback = true
                         self.teardownAVPlayer()
-                        self.startVLCPlayer(url: localURL, fileBytes: fileBytes)
+                        self.startVLCPlayer(url: fallbackURL, fileBytes: fileBytes)
                     } else {
                         self.teardownAVPlayer()
                         self.playbackError = "\(msg) Try opening it in an external player such as VLC or Infuse."
@@ -611,6 +647,27 @@ struct FullscreenVideoPlayerView: View {
         backend = .avPlayer
         isPreparing = false
         player.play()
+
+        // Fetch duration and video dimensions after playback starts so HTTP startup never stalls.
+        Task {
+            let dur = (try? await asset.load(.duration)).map { CMTimeGetSeconds($0) } ?? 0
+            var pixelW = 0
+            var pixelH = 0
+            if let track = (try? await asset.loadTracks(withMediaType: .video))?.first,
+               let nat = try? await track.load(.naturalSize),
+               let tf = try? await track.load(.preferredTransform) {
+                let sz = nat.applying(tf)
+                pixelW = Int(abs(sz.width).rounded())
+                pixelH = Int(abs(sz.height).rounded())
+            }
+            guard !Task.isCancelled, generation == loadGeneration else { return }
+            videoMeta = DecodedImageMeta(
+                pixelWidth: pixelW,
+                pixelHeight: pixelH,
+                byteCount: fileBytes,
+                durationSeconds: (dur.isFinite && dur > 0) ? dur : nil
+            )
+        }
     }
 
     private func startVLCPlayer(url: URL, fileBytes: Int) {
@@ -756,42 +813,87 @@ private final class VLCVideoController {
     var onMetadataUpdate: ((Int, Int, Double) -> Void)?
 
     private var player: RenPlayVLCPlayer?
-    private var drawableView: UIView?
+    private var containerView: UIView?
+    private var activeVideoView: UIView?
     private var pendingURL: URL?
+    private var hasStartedPlayback = false
+    private var hasReportedVideoSize = false
+    private var lastTimePublish: Double = -1
 
-    func attach(drawable: UIView) {
-        drawableView = drawable
+    func attach(drawable container: UIView) {
+        containerView = container
         if let pendingURL {
             self.pendingURL = nil
-            start(url: pendingURL, on: drawable)
+            start(url: pendingURL, in: container)
+        } else if let activeVideoView, activeVideoView.superview !== container {
+            activeVideoView.frame = container.bounds
+            activeVideoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            container.addSubview(activeVideoView)
         }
+    }
+
+    func detach(drawable container: UIView) {
+        guard containerView === container else { return }
+        containerView = nil
+        activeVideoView?.removeFromSuperview()
+        player?.setDrawable(nil)
     }
 
     func loadAndPlay(url: URL) {
         stop()
-        if let drawableView {
-            start(url: url, on: drawableView)
+        if let containerView {
+            start(url: url, in: containerView)
         } else {
             pendingURL = url
         }
     }
 
-    private func start(url: URL, on drawable: UIView) {
-        guard let vlc = RenPlayVLCPlayer(drawable: drawable) else {
+    private func start(url: URL, in container: UIView) {
+        activeVideoView?.removeFromSuperview()
+        for sub in container.subviews {
+            sub.removeFromSuperview()
+        }
+        let videoView = UIView(frame: container.bounds)
+        videoView.backgroundColor = .black
+        videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(videoView)
+        activeVideoView = videoView
+
+        guard let vlc = RenPlayVLCPlayer(drawable: videoView) else {
+            activeVideoView?.removeFromSuperview()
+            activeVideoView = nil
             onError?("MobileVLCKit runtime is unavailable.")
             return
         }
+        hasStartedPlayback = false
+        hasReportedVideoSize = false
+        lastTimePublish = -1
+        currentTime = 0
+        duration = 0
+        isBuffering = true
         vlc.onStateChanged = { [weak self] state, errMsg in
             guard let self else { return }
             switch state {
-            case .opening, .buffering:
-                self.isBuffering = true
+            case .opening:
+                if !self.hasStartedPlayback {
+                    self.isBuffering = true
+                }
+            case .buffering:
+                // Only show the spinner before initial playback starts; VLCKit 3.x fires
+                // transient buffering notifications during smooth playback.
+                if !self.hasStartedPlayback {
+                    self.isBuffering = true
+                }
             case .playing:
+                self.hasStartedPlayback = true
                 self.isBuffering = false
                 self.isPlaying = true
-                let sz = vlc.videoSize
-                if sz.width > 0 || self.duration > 0 {
-                    self.onMetadataUpdate?(Int(sz.width.rounded()), Int(sz.height.rounded()), vlc.durationSeconds)
+                if !self.hasReportedVideoSize {
+                    let sz = vlc.videoSize
+                    if sz.width > 0 && sz.height > 0 {
+                        self.hasReportedVideoSize = true
+                        self.onMetadataUpdate?(Int(sz.width.rounded()), Int(sz.height.rounded()), self.duration)
+                    }
                 }
             case .paused:
                 self.isBuffering = false
@@ -811,17 +913,28 @@ private final class VLCVideoController {
         }
         vlc.onTimeChanged = { [weak self] cur, dur in
             guard let self else { return }
-            self.currentTime = cur
-            if dur > 0 {
+            if cur > 0 || cur != self.lastTimePublish {
+                self.hasStartedPlayback = true
+                if self.isBuffering { self.isBuffering = false }
+                if !self.isPlaying { self.isPlaying = true }
+            }
+            if dur > 0 && abs(dur - self.duration) >= 0.5 {
                 self.duration = dur
             }
-            let sz = vlc.videoSize
-            if sz.width > 0 && sz.height > 0 {
-                self.onMetadataUpdate?(Int(sz.width.rounded()), Int(sz.height.rounded()), self.duration)
+            if self.lastTimePublish < 0 || abs(cur - self.lastTimePublish) >= 0.25 {
+                self.lastTimePublish = cur
+                self.currentTime = cur
+            }
+            if !self.hasReportedVideoSize {
+                let sz = vlc.videoSize
+                if sz.width > 0 && sz.height > 0 {
+                    self.hasReportedVideoSize = true
+                    self.onMetadataUpdate?(Int(sz.width.rounded()), Int(sz.height.rounded()), self.duration)
+                }
             }
         }
         player = vlc
-        vlc.loadFileURL(url)
+        vlc.loadURL(url)
         vlc.play()
         isPlaying = true
     }
@@ -860,6 +973,11 @@ private final class VLCVideoController {
         pendingURL = nil
         player?.stop()
         player = nil
+        activeVideoView?.removeFromSuperview()
+        activeVideoView = nil
+        hasStartedPlayback = false
+        hasReportedVideoSize = false
+        lastTimePublish = -1
         isPlaying = false
         isBuffering = false
         currentTime = 0
@@ -870,6 +988,17 @@ private final class VLCVideoController {
 private struct VLCVideoSurfaceView: UIViewRepresentable {
     let controller: VLCVideoController
 
+    final class Coordinator {
+        let controller: VLCVideoController
+        init(controller: VLCVideoController) {
+            self.controller = controller
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(controller: controller)
+    }
+
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
         view.backgroundColor = .black
@@ -878,6 +1007,10 @@ private struct VLCVideoSurfaceView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.controller.detach(drawable: uiView)
+    }
 }
 
 private struct NativeAVPlayerView: UIViewControllerRepresentable {

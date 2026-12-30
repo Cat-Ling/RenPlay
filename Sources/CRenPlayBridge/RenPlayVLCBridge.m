@@ -22,6 +22,7 @@
 @protocol _RPVLCMedia <NSObject>
 + (instancetype)mediaWithURL:(NSURL *)anURL;
 @property (nonatomic, readonly, nullable) id<_RPVLCTime> length;
+- (void)addOptions:(NSDictionary *)options;
 @end
 
 @protocol _RPVLCMediaPlayerDelegate <NSObject>
@@ -54,6 +55,7 @@
 + (instancetype)thumbnailerWithMedia:(id<_RPVLCMedia>)media andDelegate:(id<_RPVLCMediaThumbnailerDelegate>)delegate;
 @property (nonatomic, assign) CGFloat thumbnailWidth;
 @property (nonatomic, assign) CGFloat thumbnailHeight;
+@property (nonatomic, assign) float snapshotPosition;
 - (void)fetchThumbnail;
 @end
 
@@ -84,6 +86,34 @@ static BOOL renplay_load_vlckit(void) {
         }
     });
     return sLoaded;
+}
+
+static dispatch_queue_t renplay_vlc_stop_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        q = dispatch_queue_create("com.catling.renplay.vlc.stop", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
+static void renplay_vlc_configure_media(id<_RPVLCMedia> media, BOOL isNetwork) {
+    if (!media || ![media respondsToSelector:@selector(addOptions:)]) {
+        return;
+    }
+    NSMutableDictionary *opts = [@{
+        @"avcodec-hw": @"any",
+        @"videotoolbox": @(1),
+        @"network-caching": isNetwork ? @(1500) : @(300),
+        @"file-caching": @(300),
+        @"clock-jitter": @(0),
+        @"drop-late-frames": @(1),
+        @"skip-frames": @(1),
+    } mutableCopy];
+    if (isNetwork) {
+        opts[@"http-reconnect"] = @(1);
+    }
+    [media addOptions:opts];
 }
 
 static int renplay_map_vlc_state(NSInteger rawState) {
@@ -149,9 +179,11 @@ static int renplay_map_vlc_state(NSInteger rawState) {
     _player = nil;
     if (p) {
         p.delegate = nil;
-        [p stop];
         p.drawable = nil;
-        p.media = nil;
+        dispatch_async(renplay_vlc_stop_queue(), ^{
+            [p stop];
+            p.media = nil;
+        });
     }
 }
 
@@ -280,8 +312,39 @@ void renplay_vlc_load_file(void *handle, const char *filePath) {
     if (!url) return;
     id<_RPVLCMedia> media = [(id)mediaCls mediaWithURL:url];
     if (media) {
+        renplay_vlc_configure_media(media, NO);
         wrapper.player.media = media;
     }
+}
+
+void renplay_vlc_load_url(void *handle, const char *urlString) {
+    if (!handle || !urlString || urlString[0] == '\0') return;
+    _RPVLCPlayerWrapper *wrapper = (__bridge _RPVLCPlayerWrapper *)handle;
+    if (!wrapper.player) return;
+    Class mediaCls = NSClassFromString(@"VLCMedia");
+    if (!mediaCls) return;
+    NSString *str = [NSString stringWithUTF8String:urlString];
+    if (!str || str.length == 0) return;
+    NSURL *url = nil;
+    if ([str hasPrefix:@"http://"] || [str hasPrefix:@"https://"] || [str hasPrefix:@"file://"]) {
+        url = [NSURL URLWithString:str];
+    } else {
+        url = [NSURL fileURLWithPath:str];
+    }
+    if (!url) return;
+    id<_RPVLCMedia> media = [(id)mediaCls mediaWithURL:url];
+    if (media) {
+        renplay_vlc_configure_media(media, !url.isFileURL);
+        wrapper.player.media = media;
+    }
+}
+
+void renplay_vlc_set_drawable(void *handle, void *drawableView) {
+    if (!handle) return;
+    _RPVLCPlayerWrapper *wrapper = (__bridge _RPVLCPlayerWrapper *)handle;
+    if (!wrapper.player) return;
+    UIView *view = drawableView ? (__bridge UIView *)drawableView : nil;
+    wrapper.player.drawable = view;
 }
 
 void renplay_vlc_play(void *handle) {
@@ -378,12 +441,19 @@ void renplay_vlc_generate_thumbnail(const char *filePath, float maxPixelSize, vo
     }
     NSString *pathStr = [NSString stringWithUTF8String:filePath];
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSURL *url = pathStr ? [NSURL fileURLWithPath:pathStr] : nil;
+        NSURL *url = nil;
+        if (pathStr && ([pathStr hasPrefix:@"http://"] || [pathStr hasPrefix:@"https://"] || [pathStr hasPrefix:@"file://"])) {
+            url = [NSURL URLWithString:pathStr];
+        } else if (pathStr) {
+            url = [NSURL fileURLWithPath:pathStr];
+        }
         id<_RPVLCMedia> media = url ? [(id)mediaCls mediaWithURL:url] : nil;
         if (!media) {
             if (cb) cb(context, NULL, 0, 0.0, 0, 0);
             return;
         }
+        BOOL isNetwork = !url.isFileURL;
+        renplay_vlc_configure_media(media, isNetwork);
         _RPVLCThumbnailRequest *req = [[_RPVLCThumbnailRequest alloc] init];
         req.media = media;
         req.context = context;
@@ -396,11 +466,15 @@ void renplay_vlc_generate_thumbnail(const char *filePath, float maxPixelSize, vo
         CGFloat width = MAX(120.0, (CGFloat)maxPixelSize);
         thumbnailer.thumbnailWidth = width;
         thumbnailer.thumbnailHeight = round(width * 9.0 / 16.0);
+        if ([thumbnailer respondsToSelector:@selector(setSnapshotPosition:)]) {
+            thumbnailer.snapshotPosition = 0.15f;
+        }
         req.thumbnailer = thumbnailer;
         [renplay_active_thumb_requests() addObject:req];
         [thumbnailer fetchThumbnail];
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        int64_t timeoutSec = isNetwork ? 12 : 6;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, timeoutSec * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             if (!req.finished) {
                 [req finishWithImage:nil];
             }
@@ -416,6 +490,8 @@ void renplay_vlc_set_callbacks(void *handle, void *context, renplay_vlc_state_cb
     (void)handle; (void)context; (void)stateCb; (void)timeCb;
 }
 void renplay_vlc_load_file(void *handle, const char *filePath) { (void)handle; (void)filePath; }
+void renplay_vlc_load_url(void *handle, const char *urlString) { (void)handle; (void)urlString; }
+void renplay_vlc_set_drawable(void *handle, void *drawableView) { (void)handle; (void)drawableView; }
 void renplay_vlc_play(void *handle) { (void)handle; }
 void renplay_vlc_pause(void *handle) { (void)handle; }
 void renplay_vlc_stop(void *handle) { (void)handle; }
