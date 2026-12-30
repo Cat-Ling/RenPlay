@@ -75,11 +75,11 @@ Check the shared files first:
 3. BUNDLED ENGINES & RUNTIME MODEL
 ==========================================================================
 RenPlay runs natively on iOS/iPadOS 17+ with standard sideloading (NO JIT
-required). MetalANGLE translates OpenGL ES to Metal. 16 bundled engines:
+required). MetalANGLE translates OpenGL ES to Metal. 15 bundled engines:
 - Py 3.12 / SDL3: 8.6.2
 - Py 3.12 / SDL2: 8.5.3, 8.5.2, 8.5.0, 8.4.1
 - Py 3.9 / SDL2:  8.3.7, 8.3.4, 8.2.3, 8.1.3, 8.0.3
-- Py 2.7 / SDL2:  7.8.7, 7.8.4, 7.7.3, 7.6.3, 7.5.3, 7.4.11
+- Py 2.7 / SDL2:  7.8.7, 7.8.4, 7.7.3, 7.6.3, 7.5.3
 Frameworks follow renpy<major>_<minor>_<patch> naming (e.g. renpy8_6_2).
 
 Important lifecycle rule:
@@ -131,7 +131,7 @@ UI toggles; players never edit env vars directly:
   log endings with no Python traceback usually mean iOS Jetsam memory kill.
 - Python syntax / bytecode / Version mismatch error on launch:
   Check Detected Ren'Py Version in *-settings.txt vs Resolved Engine. Pin
-  7.4.11-7.8.7 for Ren'Py 7 / Python 2 games; try 8.0.3-8.5.3 if an 8.x
+  7.5.3-7.8.7 for Ren'Py 7 / Python 2 games; try 8.0.3-8.5.3 if an 8.x
   game hits an SDL3 regression on 8.6.2.
 - Script errors on Windows APIs (ctypes.windll, os.startfile, "\" paths),
   missing fonts, unknown Preference(), tooltips, narrator empty_window, or

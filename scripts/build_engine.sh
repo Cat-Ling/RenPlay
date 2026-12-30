@@ -71,21 +71,21 @@ if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT/renpy" ]; then
     exit 1
 fi
 
-# Locate MetalANGLE.framework (device slice only, never *-simulator). Optional for older 7.4.x builds.
+# Locate MetalANGLE.framework (device slice only, never *-simulator).
 METALANGLE_SRC="$(find "$PROTO_DIR" -path "*/ios-arm64/MetalANGLE.framework" -type d | head -n 1 || true)"
 if [ -z "$METALANGLE_SRC" ]; then
     METALANGLE_SRC="$(find "$PROTO_DIR" -name "MetalANGLE.framework" -type d -not -path "*-simulator*" | head -n 1 || true)"
 fi
+if [ -z "$METALANGLE_SRC" ]; then
+    echo "Error: MetalANGLE.framework not found in $PROTO_DIR; only MetalANGLE-based Ren'Py iOS builds are supported." >&2
+    exit 1
+fi
 
 echo "Found prototype: $PROTO_DIR"
 echo "Found SDK root:  $SDK_ROOT"
-if [ -n "$METALANGLE_SRC" ]; then
-    echo "Found MetalANGLE: $METALANGLE_SRC"
-    METALANGLE_BIN="$METALANGLE_SRC/MetalANGLE"
-    echo "MetalANGLE file type: $(file "$METALANGLE_BIN")"
-else
-    echo "MetalANGLE.framework not present in $PROTO_DIR; linking OpenGLES only."
-fi
+echo "Found MetalANGLE: $METALANGLE_SRC"
+METALANGLE_BIN="$METALANGLE_SRC/MetalANGLE"
+echo "MetalANGLE file type: $(file "$METALANGLE_BIN")"
 
 # Detect Python version and SDL version from prebuilt libraries
 PY_LIB="$(find "$PREBUILT_DIR" -maxdepth 1 -name 'libpython*.a' | sort -V | tail -n 1)"
@@ -212,6 +212,7 @@ fi
     -install_name "@rpath/${FW_NAME}.framework/${FW_NAME}" \
     -Wl,-rpath,@loader_path/.. \
     -Wl,-rpath,@executable_path/Frameworks \
+    -Wl,-dead_strip_dylibs \
     ${METALANGLE_LINK_FLAGS[@]+"${METALANGLE_LINK_FLAGS[@]}"} \
     -L "$PREBUILT_DIR" \
     "$WORK_DIR/renplay_entry.o" \

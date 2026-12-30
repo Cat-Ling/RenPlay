@@ -17,7 +17,7 @@ swift test --filter RenPlayCoreTests
 xtool dev build --ipa -c release
 ```
 
-`fetch_engines.sh` downloads `MetalANGLE.framework`, `MobileVLCKit.framework`, `renpy7_4_11.framework` through `renpy8_6_2.framework` (16 versions: `7.4.11`, `7.5.3`, `7.6.3`, `7.7.3`, `7.8.4`, `7.8.7`, `8.0.3`, `8.1.3`, `8.2.3`, `8.3.4`, `8.3.7`, `8.4.1`, `8.5.0`, `8.5.2`, `8.5.3`, `8.6.2`), `7.4.11.zip` through `8.6.2.zip`, `engines-manifest.json`, and `TheQuestionDemo.zip` from the release tag (`engines-v1` by default, or pass a tag argument) into `BundleResources/`.
+`fetch_engines.sh` downloads `MetalANGLE.framework`, `MobileVLCKit.framework`, `renpy7_5_3.framework` through `renpy8_6_2.framework` (15 versions: `7.5.3`, `7.6.3`, `7.7.3`, `7.8.4`, `7.8.7`, `8.0.3`, `8.1.3`, `8.2.3`, `8.3.4`, `8.3.7`, `8.4.1`, `8.5.0`, `8.5.2`, `8.5.3`, `8.6.2`), `7.5.3.zip` through `8.6.2.zip`, `engines-manifest.json`, and `TheQuestionDemo.zip` from the release tag (`engines-v1` by default, or pass a tag argument) into `BundleResources/`.
 
 `xtool dev build --ipa -c release` packages the app according to [xtool.yml](xtool.yml) (`bundleID: com.catling.RenPlay`, `product: RenPlay`) and writes the IPA under `xtool/RenPlay.ipa`.
 
@@ -26,7 +26,7 @@ xtool dev build --ipa -c release
 [scripts/build_engine.sh](scripts/build_engine.sh) converts official `renpy/renpy` release archives (`renpy-<ver>-renios.zip` and `renpy-<ver>-sdk.zip`) into a single dynamic iOS `.framework` plus matching pure-Python runtime zip:
 
 1. Downloads `renpy-<ver>-renios.zip` and `renpy-<ver>-sdk.zip` with a 3-tier fallback (mirror release assets first if present, then upstream `renpy/renpy` GitHub Releases, then `renpy.org/dl/<ver>`).
-2. Links upstream prebuilt static archives (`librenpython`, `libpython*`, `libSDL2`/`libSDL3`, `SDL2_image`/`SDL3_image`, `freetype`, FFmpeg libraries, `webp`, etc.) into a dynamic `renpy<major>_<minor>_<patch>.framework` exporting `renplay_launch`. `MetalANGLE` linking is optional when absent on older releases such as `7.4.x`.
+2. Links upstream prebuilt static archives (`librenpython`, `libpython*`, `libSDL2`/`libSDL3`, `SDL2_image`/`SDL3_image`, `freetype`, FFmpeg libraries, `webp`, etc.) into a dynamic `renpy<major>_<minor>_<patch>.framework` exporting `renplay_launch`. Links `MetalANGLE.framework` ahead of system frameworks and passes `-Wl,-dead_strip_dylibs` so unused Apple frameworks (such as `OpenGLES` on SDL3) are stripped.
 3. Injects [scripts/engine_main.py](scripts/engine_main.py) (`base/main.py`) and [scripts/99renplay_overrides.rpy](scripts/99renplay_overrides.rpy) (`base/renpy/common/99renplay_overrides.rpy`) into the runtime `.zip`.
 
 At app runtime, [EngineLauncher.swift](Sources/RenPlay/EngineLauncher.swift) also syncs the bundled `scripts/engine_main.py` and `scripts/99renplay_overrides.rpy` directly from the app bundle into cached unpacked engine folders on launch, so Python override updates do not wait on rebuilding the binary engine release packs.

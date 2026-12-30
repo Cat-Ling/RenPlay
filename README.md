@@ -10,7 +10,7 @@
 | **[CRenPlayBridge](Sources/CRenPlayBridge)** | Objective-C/C bridge handling `dlopen` engine loading, `MetalANGLE` GLES-on-Metal preload, SDL2/SDL3 `UIWindowScene` swizzling, native keyboard input, multi-touch gesture recognizers, `AVPlayer` video hooks, and `PHPhotoLibrary` screenshot export. |
 | **[CSMB2](Sources/CSMB2)** | Vendored `libsmb2` client providing range-read (`renplay_smb_pread`) streaming over SMBv2/v3 network shares without downloading game assets ahead of time. |
 | **[RenPlay App](Sources/RenPlay)** | SwiftUI interface, game library, fullscreen asset gallery, Wi-Fi HTTP uploader, passthrough In-Game Overlay, and privacy-scrubbed AI diagnostics export. |
-| **[Engine Packs](scripts/fetch_engines.sh)** | 16 prebuilt engines (`7.4.11`–`7.8.7` Py 2.7/SDL2, `8.0.3`–`8.3.7` Py 3.9/SDL2, `8.4.1`–`8.5.3` Py 3.12/SDL2, `8.6.2` Py 3.12/SDL3) plus `MetalANGLE.framework` and lazy-loaded `MobileVLCKit.framework`. |
+| **[Engine Packs](scripts/fetch_engines.sh)** | 15 prebuilt engines (`7.5.3`–`7.8.7` Py 2.7/SDL2, `8.0.3`–`8.3.7` Py 3.9/SDL2, `8.4.1`–`8.5.3` Py 3.12/SDL2, `8.6.2` Py 3.12/SDL3) plus `MetalANGLE.framework` and lazy-loaded `MobileVLCKit.framework`. |
 
 ## Features
 
