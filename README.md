@@ -20,6 +20,7 @@
 - **Direct save launch & Save Manager**: Resume the newest save slot from a game page or tap any save card to launch directly into that save; keep Kept Saves across delete/re-import, manage ZIP backups, and relink Save Folders.
 - **Mobile controls & multi-touch gestures**: Passthrough In-Game Overlay, toggleable Quick Bar (Rollback, Keyboard, Toggle Skip, Quick Save), Virtual Mouse trackpad with vector pointer, native iOS keyboard bridge with Esc/Ctrl/Alt modifiers, and customizable multi-finger tap/swipe gestures.
 - **Runtime tools & diagnostics**: Live Variable Editor/freezer, Dialogue Progress tracker, Gallery Unlocker, Device Variants overrides, Safe Mode, configurable screenshot destination (`Documents Folder` / `Photos App` / `Documents & Photos`), and **Share Diagnostics for AI**.
+- **Compatibility Patches**: Enabled by default with a per-game toggle (disabled in Safe Mode). Shims Windows APIs and backslash paths, plus runtime fixes ported from [JoiPlay's Ren'Py fork](https://github.com/joiplay/renpy) for missing fonts, unknown `Preference()` actions, broken tooltips, custom narrators without `empty_window()`, uniformly indented scripts, and legacy `renpy.loadsave` aliases.
 
 ## Requirements & Sideloading
 

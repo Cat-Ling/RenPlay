@@ -108,7 +108,10 @@ UI toggles; players never edit env vars directly:
 - RENPY_SAFE_MODE: "1" enables Safe Mode.
 - RENPY_COMPAT_PATCHES: "1" shims os.startfile, ctypes.windll (plus
   GetSystemMetrics), backslash path normalization, and disables mobile
-  quit-on-background / autoreload.
+  quit-on-background / autoreload. Also applies runtime fixes ported from
+  JoiPlay: DejaVuSans.ttf replaces missing fonts; unknown Preference(),
+  tooltip errors, narrators without empty_window(), and uniformly indented
+  scripts no longer crash; renpy.loadsave keeps pickle/dumps aliases.
 - RENPY_LESS_MEMORY: set (or unset when off; Ren'Py checks key presence).
 - RENPY_LESS_UPDATES: set (or unset when off; Ren'Py checks key presence).
 - RENPY_ALLOW_NETWORK: "0" blocks non-localhost socket.socket.connect.
@@ -130,7 +133,9 @@ UI toggles; players never edit env vars directly:
   Check Detected Ren'Py Version in *-settings.txt vs Resolved Engine. Pin
   7.8.7 for Ren'Py 7 / Python 2 games; try 8.4.1 or 8.5.3 if an 8.x game
   hits an SDL3 regression on 8.6.2.
-- Script errors on Windows APIs (ctypes.windll, os.startfile, "\" paths):
+- Script errors on Windows APIs (ctypes.windll, os.startfile, "\" paths),
+  missing fonts, unknown Preference(), tooltips, narrator empty_window, or
+  "Unexpected indentation at start of file":
   Turn ON Compatibility Patches (off in Safe Mode).
 - "Network access disabled by RenPlay" in traceback:
   Turn ON Settings > Allow Network by Default, or turn OFF Use Global

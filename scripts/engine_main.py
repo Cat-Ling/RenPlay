@@ -535,11 +535,83 @@ def _install_renplay_savetoken_hooks(renpy_mod):
     _st._renplay_savetoken_hooked = True
 
 
+# Compatibility patches ported from JoiPlay's Ren'Py fork (https://github.com/joiplay/renpy).
+# Wrapping engine functions at runtime covers every bundled engine without rebuilding packs.
+# Store-level wrappers live in 99renplay_overrides.rpy.
+_FALLBACK_FONT = "DejaVuSans.ttf"
+_COMPAT_STR_TYPES = (type(b""), type(u""))
+
+
+def _compat_wrap(owner, name, make_wrapper):
+    original = getattr(owner, name)
+    if not getattr(original, "_renplay_compat", False):
+        wrapper = make_wrapper(original)
+        wrapper._renplay_compat = True
+        setattr(owner, name, wrapper)
+
+
+def _install_renplay_compat_patches(renpy_mod):
+    if os.environ.get("RENPY_COMPAT_PATCHES") != "1" or os.environ.get("RENPY_SAFE_MODE") == "1":
+        return
+
+    font = renpy_mod.text.font
+    lexer = renpy_mod.lexer
+    loadsave = renpy_mod.loadsave
+    parser = renpy_mod.parser
+
+    if not hasattr(loadsave, "pickle"):
+        loadsave.pickle = renpy_mod.compat.pickle
+    if not hasattr(loadsave, "dumps"):
+        loadsave.dumps = renpy_mod.compat.pickle.dumps
+
+    def ignore_tooltip_errors(original):
+        def get_tooltip(action):
+            try:
+                return original(action)
+            except Exception:
+                return None
+        return get_tooltip
+
+    def replace_missing_font(original):
+        def load_face(fn, shaper):
+            try:
+                return original(fn, shaper)
+            except Exception:
+                if not isinstance(fn, _COMPAT_STR_TYPES):
+                    raise
+                name = fn.split("@", 1)[-1]
+                if name == _FALLBACK_FONT or renpy_mod.loader.loadable(name, directory="fonts"):
+                    raise
+            print("RenPlay: font %r not found, using %s" % (fn, _FALLBACK_FONT))
+            face = font.face_cache[fn, shaper] = original(_FALLBACK_FONT, shaper)
+            return face
+        return load_face
+
+    def allow_indented_start(original):
+        def group_logical_lines(lines):
+            if lines and lines[0][2].startswith(" "):
+                indent = min(len(text) - len(text.lstrip(" ")) for _, _, text in lines)
+                if indent > 0:
+                    lines = [(filename, number, text[indent:]) for filename, number, text in lines]
+            return original(lines)
+        return group_logical_lines
+
+    _compat_wrap(renpy_mod.display.behavior, "get_tooltip", ignore_tooltip_errors)
+    _compat_wrap(font, "load_face", replace_missing_font)
+    # parser imports group_logical_lines by name, so wrap both modules.
+    _compat_wrap(lexer, "group_logical_lines", allow_indented_start)
+    _compat_wrap(parser, "group_logical_lines", allow_indented_start)
+
+
 def predefined_searchpath(commondir):
     import renpy
 
     _install_renplay_smb_loader(renpy)
     _install_renplay_savetoken_hooks(renpy)
+    try:
+        _install_renplay_compat_patches(renpy)
+    except Exception as exc:
+        print("RenPlay: compatibility patches unavailable: %r" % (exc,))
 
     searchpath = [renpy.config.gamedir]
     if "RENPY_SEARCHPATH" in os.environ:

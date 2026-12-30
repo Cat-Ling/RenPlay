@@ -4,6 +4,38 @@
 # Loaded from renpy/common after game options.rpy so RenPlay runtime toggles,
 # native iOS keyboard/mouse hooks, variable tools, and HUD commands apply across 7.x and 8.x.
 
+# Store-level compatibility patches ported from JoiPlay's Ren'Py fork; engine_main.py has
+# the engine-level ones. Runs after 00library.rpy (-1700) and 00preferences.rpy (-1500).
+init -1400 python hide:
+    import functools as _renplay_functools
+    import os as _renplay_os
+
+    if _renplay_os.environ.get("RENPY_COMPAT_PATCHES") == "1" and _renplay_os.environ.get("RENPY_SAFE_MODE") != "1":
+        _orig_preference = renpy.store.Preference
+        _orig_empty_window = config.empty_window
+
+        @_renplay_functools.wraps(_orig_preference)
+        def _renplay_preference(*args, **kwargs):
+            try:
+                return _orig_preference(*args, **kwargs)
+            except Exception as exc:
+                if "is unknown" not in repr(exc):
+                    raise
+                return None
+
+        def _renplay_empty_window():
+            try:
+                _orig_empty_window()
+            except AttributeError:
+                # Fallback when the game replaces narrator with a callable lacking empty_window().
+                narrator = renpy.store.narrator
+                if isinstance(narrator, renpy.store.NVLCharacter):
+                    narrator = renpy.store._narrator
+                narrator("", interact=False, _call_done=False)
+
+        renpy.store.Preference = _renplay_preference
+        config.empty_window = _renplay_empty_window
+
 init 999 python hide:
     import ctypes as _renplay_ctypes
     import json as _renplay_json

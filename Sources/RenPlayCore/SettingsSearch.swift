@@ -170,11 +170,11 @@ public enum SettingsSearchCatalog {
         SettingsSearchItem(
             id: "compatibility-patches",
             title: "Compatibility Patches",
-            subtitle: "Shim Windows APIs and backslash paths",
+            subtitle: "Shim Windows APIs, paths, missing fonts, and legacy scripts",
             category: .playbackAndEngine,
             route: .renpyOptions,
             systemImage: "wrench.and.screwdriver",
-            keywords: ["windows", "windll", "ctypes", "startfile", "backslash", "path", "fix", "patch", "error", "RENPY_COMPAT_PATCHES"]
+            keywords: ["windows", "windll", "ctypes", "startfile", "backslash", "path", "font", "preference", "tooltip", "narrator", "indentation", "fix", "patch", "error", "RENPY_COMPAT_PATCHES"]
         ),
         SettingsSearchItem(
             id: "override-variant",

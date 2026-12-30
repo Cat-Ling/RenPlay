@@ -116,7 +116,8 @@ def check_script_parity() -> None:
     check("private static let engineMainScript =" not in launcher_text, "EngineLauncher has no duplicated engineMainScript literal")
 
     file_ov = (ROOT / "scripts/99renplay_overrides.rpy").read_text(encoding="utf-8")
-    ov_py = re.split(r"init 999 python(?:\s+hide)?:\n", file_ov, maxsplit=1)[1]
+    ov_early, ov_py = re.split(r"init 999 python(?:\s+hide)?:\n", file_ov, maxsplit=1)
+    ast.parse(textwrap.dedent(ov_early.split("init -1400 python hide:\n", 1)[1]))
     ast.parse(textwrap.dedent(ov_py))
     check("scripts/99renplay_overrides.rpy" in xtool_text, "xtool.yml bundles scripts/99renplay_overrides.rpy")
     check('"99renplay_overrides"' in launcher_text, "EngineLauncher loads bundled 99renplay_overrides.rpy")
