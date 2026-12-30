@@ -70,14 +70,22 @@ VLC_DEST="$FW_DIR/MobileVLCKit.framework"
 if [ ! -f "$VLC_DEST/MobileVLCKit" ]; then
     echo "Fetching MobileVLCKit ${VLC_VERSION}..."
     curl -fSL --retry 3 "$VLC_URL" -o "$TMP_DIR/MobileVLCKit.tar.xz"
-    VLC_SLICE=$(tar -tJf "$TMP_DIR/MobileVLCKit.tar.xz" | awk -F/ '/MobileVLCKit\.xcframework\/ios-arm64[^/]*\/MobileVLCKit\.framework\/Info\.plist$/ { sub("/Info.plist$", ""); print; exit }')
+    VLC_SLICE=$(tar -tJf "$TMP_DIR/MobileVLCKit.tar.xz" \
+        | grep -E 'MobileVLCKit\.xcframework/ios-arm64[^/]*/MobileVLCKit\.framework/Info\.plist$' \
+        | grep -v -- '-simulator/' \
+        | sed 's|/Info\.plist$||' \
+        | sed -n '1p' || true)
     if [ -n "$VLC_SLICE" ]; then
         tar -xJf "$TMP_DIR/MobileVLCKit.tar.xz" -C "$TMP_DIR" "$VLC_SLICE"
         rm -rf "$VLC_DEST"
         mv "$TMP_DIR/$VLC_SLICE" "$VLC_DEST"
         # Thin universal binary to arm64 on macOS runners to keep the IPA smaller.
         if command -v lipo >/dev/null 2>&1; then
-            lipo "$VLC_DEST/MobileVLCKit" -thin arm64 -output "$VLC_DEST/MobileVLCKit.arm64" && mv "$VLC_DEST/MobileVLCKit.arm64" "$VLC_DEST/MobileVLCKit"
+            VLC_ARCHS="$(lipo -archs "$VLC_DEST/MobileVLCKit" 2>/dev/null || true)"
+            if [[ "$VLC_ARCHS" == *" "* && "$VLC_ARCHS" == *"arm64"* ]]; then
+                lipo "$VLC_DEST/MobileVLCKit" -thin arm64 -output "$VLC_DEST/MobileVLCKit.arm64" \
+                    && mv "$VLC_DEST/MobileVLCKit.arm64" "$VLC_DEST/MobileVLCKit"
+            fi
         fi
         echo "Installed MobileVLCKit.framework (${VLC_VERSION})"
     else
