@@ -31,7 +31,7 @@ swift test --filter RenPlayCoreTests
 xtool dev build --ipa -c release
 ```
 
-To fetch the prebuilt dynamic Ren'Py `.framework` bundles (`7.8.7`, `8.3.7`, `8.4.1`, `8.5.3`, `8.6.2`), `MetalANGLE.framework`, and Python script archives into `BundleResources/`:
+To fetch the 16 prebuilt dynamic Ren'Py `.framework` bundles (`7.4.11`, `7.5.3`, `7.6.3`, `7.7.3`, `7.8.4`, `7.8.7`, `8.0.3`, `8.1.3`, `8.2.3`, `8.3.4`, `8.3.7`, `8.4.1`, `8.5.0`, `8.5.2`, `8.5.3`, `8.6.2`), `MetalANGLE.framework`, `MobileVLCKit.framework`, and Python script archives into `BundleResources/`:
 
 ```sh
 ./scripts/fetch_engines.sh
@@ -41,7 +41,7 @@ To fetch the prebuilt dynamic Ren'Py `.framework` bundles (`7.8.7`, `8.3.7`, `8.
 
 1. **Linux Test Portability**: Keep all `RenPlayCore` and `CSMB2` sources free of UIKit imports. Gate iOS-only code in `CRenPlayBridge` with `#if TARGET_OS_IOS` and in `RenPlay` with `#if canImport(UIKit)` (or `#if canImport(UIKit) && canImport(SwiftUI)`).
 2. **Bundled Runtime Scripts**: [scripts/engine_main.py](scripts/engine_main.py) and [scripts/99renplay_overrides.rpy](scripts/99renplay_overrides.rpy) are packaged directly into the app bundle via [xtool.yml](xtool.yml) and synced into unpacked engine folders by `EngineLauncher.syncRuntimeOverrides`. `scripts/check_docs_and_ai_guide.py` validates both scripts and checks that [EngineLauncher.swift](Sources/RenPlay/EngineLauncher.swift) loads them from the bundle without duplicated string literals.
-3. **Python 2.7 + 3.12 Compatibility**: `99renplay_overrides.rpy` and `engine_main.py` execute inside both Ren'Py 7.8.7 (Python 2.7) and Ren'Py 8.x (Python 3.9/3.12). Avoid f-strings, type annotations, `pathlib` assumptions, or Python 3-only standard library modules in those two files.
+3. **Python 2.7 + 3.12 Compatibility**: `99renplay_overrides.rpy` and `engine_main.py` execute inside both Ren'Py 7.x (`7.4.11`–`7.8.7`, Python 2.7) and Ren'Py 8.x (Python 3.9/3.12). Avoid f-strings, type annotations, `pathlib` assumptions, or Python 3-only standard library modules in those two files.
 4. **C Symbol Visibility for `ctypes`**: Functions looked up dynamically by Python via `ctypes.CDLL(None)` (`renplay_bridge_*` and `renplay_smb_pread` in [RenPlayBridge.m](Sources/CRenPlayBridge/RenPlayBridge.m)) MUST carry `__attribute__((visibility("default"), used))` so LTO/dead-strip in `-c release` retains them in the `RenPlay` Mach-O binary.
 5. **Single Engine Per Process & CFRunLoop Dispatch**: `renplay_launch_engine` `dlopen`s one framework per process lifetime (`g_loaded_framework`). Clean game exits call `Darwin._exit(0)`. Game launch and keyboard presentation must schedule via `RunLoop.main` / `CFRunLoopPerformBlock` so UIKit and XPC keyboard services continue draining while SDL owns the event loop.
 6. **Environment Presence Semantics**: Ren'Py checks key membership for `RENPY_LESS_MEMORY` and `RENPY_LESS_UPDATES` (`"RENPY_LESS_MEMORY" in os.environ`), not `"0"` vs `"1"`. Call `unsetenv(...)` when disabled in [RenPlayBridge.m](Sources/CRenPlayBridge/RenPlayBridge.m).

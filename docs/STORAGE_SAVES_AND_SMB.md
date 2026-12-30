@@ -20,6 +20,7 @@ Internal library root under `Documents/RenPlay/`:
 - `Logs/<gameUUID>/`: Per-game `renplay_session.log`.
 - `Exports/`, `Import/`: Staging and export folders.
 - `Library/Application Support/RenPlay/Engines/<version>/`: Unpacked Ren'Py script packs and cache markers.
+- `Library/Caches/RenPlay/Thumbnails/<gameID>/`: Unified per-game cover and gallery thumbnail cache (120 MB LRU cap, purged on game delete and orphan sweep, clearable via **Storage Manager > Clear Thumbnail Cache**).
 
 ## 2. Import & Streaming Extraction ([ArchiveExtractor.swift](../Sources/RenPlayCore/ArchiveExtractor.swift))
 

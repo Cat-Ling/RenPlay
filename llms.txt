@@ -1,6 +1,6 @@
 # RenPlay
 
-> Native iOS and iPadOS visual novel player for Ren'Py games (versions 7.8.7 through 8.6.2), built with Swift 6, SwiftUI, Objective-C/C, MetalANGLE, and xtool. No JIT required.
+> Native iOS and iPadOS visual novel player for Ren'Py games (versions 7.4.11 through 8.6.2), built with Swift 6, SwiftUI, Objective-C/C, MetalANGLE, MobileVLCKit, and xtool. No JIT required.
 
 ## Core Documentation
 

@@ -192,7 +192,7 @@ public enum SettingsSearchCatalog {
             category: .playbackAndEngine,
             route: .bundledEngines,
             systemImage: "shippingbox",
-            keywords: ["7.8.7", "8.3.7", "8.4.1", "8.5.3", "8.6.2", "python", "sdl2", "sdl3", "framework", "runtime"]
+            keywords: ["7.4.11", "7.5.3", "7.6.3", "7.7.3", "7.8.4", "7.8.7", "8.0.3", "8.1.3", "8.2.3", "8.3.4", "8.3.7", "8.4.1", "8.5.0", "8.5.2", "8.5.3", "8.6.2", "python", "sdl2", "sdl3", "framework", "runtime"]
         ),
 
         // Controls & Overlay
@@ -288,7 +288,7 @@ public enum SettingsSearchCatalog {
             category: .storageAndTransfers,
             route: .storageManager,
             systemImage: "internaldrive",
-            keywords: ["disk", "space", "gb", "mb", "clear", "cache", "delete", "cleanup", "exports", "backups", "screenshots"]
+            keywords: ["disk", "space", "gb", "mb", "clear", "cache", "delete", "cleanup", "exports", "backups", "screenshots", "thumbnail", "thumbnails"]
         ),
         SettingsSearchItem(
             id: "refresh-artwork",
@@ -353,7 +353,7 @@ public enum SettingsSearchCatalog {
             category: .diagnosticsAndAbout,
             route: .aboutLicenses,
             systemImage: "info.circle",
-            keywords: ["gpl", "open source", "version", "libsmb2", "zstd", "credits"]
+            keywords: ["gpl", "open source", "version", "libsmb2", "zstd", "vlc", "mobilevlckit", "metalangle", "joiplay", "credits"]
         ),
     ]
 

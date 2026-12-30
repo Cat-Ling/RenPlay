@@ -544,7 +544,7 @@ struct AboutAndDiagnosticsView: View {
                             .font(.title2.bold())
                         Text("Copyright (C) 2026 RenPlay Contributors")
                         Text("This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.")
-                        Text("Includes libsmb2 (LGPL-2.1-or-later) and Zstandard (BSD-3-Clause).")
+                        Text("Includes libsmb2 (LGPL-2.1-or-later), MobileVLCKit / libvlc (LGPL-2.1-or-later), MetalANGLE (BSD-3-Clause), and Zstandard (BSD-3-Clause). Compatibility patches include fixes ported from JoiPlay's Ren'Py fork (MIT).")
                             .font(.footnote)
                         Text("RenPlay is an independent open-source project and is not affiliated with Ren'Py.")
                             .foregroundStyle(.secondary)
